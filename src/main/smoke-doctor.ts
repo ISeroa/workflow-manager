@@ -66,6 +66,19 @@ export async function runDoctorSmoke(win: BrowserWindow) {
     record('Git 사용자 설정 후 재점검 통과', /wf-teammate@example\.invalid/.test(cfg), gitConfig);
     await shot('git-identity-set');
 
+    // fake Claude(.js)로 바꿔 다시 점검: 설치·로그인 정상, EFTYPE 오류 없음
+    const fakeClaude = process.env.WF_SMOKE_FAKE_CLAUDE;
+    if (!fakeClaude) throw new Error('WF_SMOKE_FAKE_CLAUDE가 없어요 (scripts/smoke-doctor.mjs로 실행하세요)');
+    process.env.WF_CLAUDE_EXE = fakeClaude;
+    await js(`${q('doctor-rerun')}.click()`);
+    await waitFor('fake Claude 정상', `${q('doctor-Claude Code')}?.className.includes('d-ok') && ${q('doctor-Claude 로그인')}?.className.includes('d-ok')`, 60_000);
+    record('fake Claude 설치됨 표시', (await text('doctor-Claude Code')).includes('fake'), await text('doctor-Claude Code'));
+    record('fake Claude 로그인 정상', (await text('doctor-Claude 로그인')).includes('fake@example.invalid'), await text('doctor-Claude 로그인'));
+    const doctorText = await text('doctor');
+    const errText = await text('error');
+    record('환경 점검·오류 영역에 EFTYPE 없음', !/EFTYPE/.test(doctorText) && !/EFTYPE/.test(errText), errText || undefined);
+    await shot('fake-claude-ok');
+
     // gh 설치 버튼: 이미 설치된 PC라 winget이 "이미 설치"로 끝나는지 확인
     await js(`${q('fix-GitHub CLI')}.click()`);
     await waitFor('설치 진행 표시', `${q('fix-GitHub CLI')}?.textContent === '설치 중…'`, 10_000);

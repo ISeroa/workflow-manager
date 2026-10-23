@@ -10,6 +10,13 @@ import { WorkflowService } from '../src/core/service.js';
 import { LocalStore } from '../src/core/store.js';
 
 const projectRoot = path.resolve(__dirname, '../../..');
+// 유료 실환경 E2E: 실제 Claude를 여러 번 실행한다. 명시적으로 허용(WF_REAL_CLAUDE_E2E=1)하지 않으면 아무것도 하지 않고 끝낸다.
+if (process.env.WF_REAL_CLAUDE_E2E !== '1') {
+  console.error('npm run e2e는 실제(유료) Claude를 실행하는 실환경 E2E예요. 실행하려면 WF_REAL_CLAUDE_E2E=1을 설정하세요. (일반 검증은 fake-claude를 쓰는 e2e:*·smoke:*를 쓰세요)');
+  process.exit(2);
+}
+process.env.WF_TEST = '1';
+process.env.WF_ALLOW_REAL_CLAUDE = '1';
 const repo = path.join(projectRoot, '.sandbox', 'e2e-repo');
 const origin = `${repo}.origin.git`;
 const results: { name: string; ok: boolean; detail?: string }[] = [];
