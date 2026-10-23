@@ -1,23 +1,40 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  FONT_LIMITS,
   PACKAGE_SCOPE,
+  type Activity,
+  type BranchSwitchView,
+  type SectionId,
+  type ViewState,
   type ChangedFile,
   type ChangesView,
   type CheckResult,
   type DoctorCheck,
   type FixAction,
   type FixResult,
+  type LocalSettings,
+  type PathKind,
+  type PushPlan,
+  type RebaseMode,
+  type RebasePlan,
+  type ThemeChoice,
   type IpcResult,
   type PackageView,
   type PrView,
   type RunEvent,
   type Snapshot,
+  type StackStartPlan,
+  type StackView,
   type TaskState,
   type TaskView,
   type VerifyEvent,
   type VerifyView,
+  type CompletedWp,
+  type GuideStepView,
+  type WpPrView,
   type WfApi,
 } from '../shared/types';
+import { checkPrTitle } from '../shared/prtitle';
 
 declare global {
   interface Window {
@@ -26,13 +43,56 @@ declare global {
 }
 
 type Sel = { wp: string; ct: string };
+type RebaseState = { wp: string; mode: RebaseMode; plan?: RebasePlan; loading: boolean };
+
+/** Stacked 상태 표시. 색만이 아니라 기호·문구를 함께 쓴다. */
+const STACK_BADGE: Record<StackView['state'], { cls: string; text: string }> = {
+  stacked: { cls: 'plain', text: '⧉ Stacked · 선행 PR 대기' },
+  'parent-updated': { cls: 'next', text: '↻ 선행 브랜치 갱신됨' },
+  included: { cls: 'warn', text: '≈ 선행 변경 포함 · PR Merge 확인 필요' },
+  ready: { cls: 'done', text: '✓ Ready to Rebase' },
+  conflict: { cls: 'fail', text: '✕ Rebase Conflict' },
+  broken: { cls: 'warn', text: '! Stack 확인 필요' },
+  rebased: { cls: 'plain', text: '✓ 대상으로 이동 완료' },
+};
+
+function StackBadge({ wp, s }: { wp: string; s: StackView }) {
+  const b = STACK_BADGE[s.state];
+  const title = [
+    `최종 대상: ${s.target} (${s.targetRef})`,
+    `임시 기반: ${s.parent}${s.parentHash ? ` ${s.parentHash.slice(0, 7)}` : ' (삭제됨)'}`,
+    `Stack Anchor: ${s.anchor.slice(0, 7)}`,
+    `구현 Commit: ${s.commits}`,
+    s.reason ?? '',
+    s.parentPr?.number ? `선행 PR #${s.parentPr.number} ${s.parentPr.state ?? ''} → ${s.parentPr.base ?? ''}${s.parentPr.checkedAt ? ` (확인 ${fmtTime(s.parentPr.checkedAt)})` : ''}` : '선행 PR: 아직 연결되지 않음',
+    s.parentPr?.note ?? '',
+    s.parentPr?.error ? `이번 확인 실패: ${s.parentPr.error}` : '',
+    s.backups.length ? `백업: ${s.backups[s.backups.length - 1]}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  return (
+    <span className={`badge ${b.cls}`} title={title} data-testid={`stack-${wp}`}>
+      {b.text}
+    </span>
+  );
+}
 type DoneEvent = Extract<RunEvent, { type: 'done' }>;
 type Live = { names: string[]; current: number; outputs: string[]; results: (CheckResult | undefined)[]; outcome?: string };
 
-const STATE_ICON: Record<TaskState, string> = { done: '✓', next: '▸', pending: '○', running: '◐', review: '◑' };
-const STATE_LABEL: Record<TaskState, string> = { done: '완료', next: '다음', pending: '대기', running: '실행 중', review: '검토 필요' };
-const FILE_STATUS: Record<ChangedFile['status'], string> = { added: 'A', modified: 'M', deleted: 'D', renamed: 'R' };
-const CATEGORY_LABEL = { allowed: '', outOfScope: '범위 밖', protected: '보호 경로 · 직접 작업' };
+const STATE_ICON: Record<TaskState, string> = { done: '✓', next: '▶', pending: '○', running: '◐', review: '!', unverified: '?', merged: '✓' };
+const STATE_LABEL: Record<TaskState, string> = {
+  done: '커밋 완료',
+  next: '다음 작업',
+  pending: '대기',
+  running: '실행 중',
+  review: '검토 필요',
+  unverified: '확인 필요',
+  merged: 'WP Merge로 완료',
+};
+const LOST_TEXT = '확인 필요: Rebase 후 완료 기록을 찾지 못함';
+export const FILE_STATUS: Record<ChangedFile['status'], string> = { added: 'A', modified: 'M', deleted: 'D', renamed: 'R' };
+export const CATEGORY_LABEL = { allowed: '', outOfScope: '범위 밖', protected: '보호 경로 · 직접 작업' };
 const OUTCOME_LABEL = { success: '완료', error: '실패', cancelled: '중단됨', timeout: '시간 초과' };
 const CHECK_LABEL: Record<CheckResult['outcome'], string> = {
   passed: '통과',
@@ -46,6 +106,250 @@ const LIVE_CHARS = 6000;
 
 const key = (wp: string, scope: string) => `${wp}/${scope}`;
 
+/** 글자 크기 설정을 문서 전체에 적용한다 (rem·변수로 비례). */
+export function applyFonts(st: Pick<LocalSettings, 'uiFontSize' | 'codeFontSize'>) {
+  const s = document.documentElement.style;
+  s.setProperty('--ui-size', `${st.uiFontSize}px`);
+  s.setProperty('--code-size', `${st.codeFontSize}px`);
+}
+
+/** CT 상태 배지. 실행 결과가 실패면 검토 필요 대신 실패로 보여 준다. 색만이 아니라 기호·문구를 함께 쓴다. */
+function stateBadge(t: TaskView): { cls: string; text: string } {
+  if (t.state === 'review' && (t.session?.lastOutcome === 'error' || t.session?.lastOutcome === 'timeout')) {
+    return { cls: 'fail', text: `✕ ${OUTCOME_LABEL[t.session.lastOutcome]} · 검토 필요` };
+  }
+  return { cls: t.state, text: `${STATE_ICON[t.state]} ${STATE_LABEL[t.state]}` };
+}
+
+/** 커밋 완료와 Push 완료를 구분한다. 원격이 없으면 Push 정보를 붙이지 않는다. */
+function pushNote(t: TaskView): string {
+  if (t.state === 'done' && t.inBase) return '이미 base에 포함됨';
+  if (t.state !== 'done' || t.pushed === undefined) return '';
+  return t.pushed ? 'Push 완료' : 'Push 전';
+}
+
+export function StateBadge({ t }: { t: TaskView }) {
+  const b = stateBadge(t);
+  const p = pushNote(t);
+  return (
+    <span className={`badge ${b.cls}`} data-testid={`badge-${t.id}`} title={t.state === 'unverified' ? LOST_TEXT : undefined}>
+      {b.text}
+      {p && <span style={{ fontWeight: 400 }}> · {p}</span>}
+    </span>
+  );
+}
+
+/** ISO 시각을 짧게 (예: 10. 21. 오후 03:30) */
+const fmtTime = (iso?: string) =>
+  iso ? new Date(iso).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+
+/** WP의 PR 상태 문구. "CT 커밋 완료"와 구분해 Merge 대기·WP 완료를 따로 쓴다. 색만이 아니라 기호·문구를 함께 쓴다. */
+function wpPrLabel(pr: WpPrView): { cls: string; text: string } {
+  switch (pr.state) {
+    case 'merged':
+      return { cls: 'done', text: `✓ WP 완료 · PR #${pr.number} Merged${pr.mergedAt ? ` ${fmtTime(pr.mergedAt)}` : ''}` };
+    case 'open':
+      return { cls: 'next', text: `⧗ Merge 대기 · PR #${pr.number}` };
+    case 'draft':
+      return { cls: 'plain', text: `✎ Draft · Merge 대기 · PR #${pr.number}` };
+    case 'closed':
+      return { cls: 'warn', text: `⊘ 병합 없이 닫힘 · PR #${pr.number}` };
+    case 'ambiguous':
+      return { cls: 'warn', text: '? PR 연결 확인 필요' };
+    default:
+      return { cls: 'plain', text: 'PR 없음' };
+  }
+}
+
+/** 좁은 행(PR 준비 행·완료 WP 요약 행)용 짧은 문구 */
+function wpPrShort(pr: WpPrView): { cls: string; text: string } {
+  const full = wpPrLabel(pr);
+  const short: Record<WpPrView['state'], string> = {
+    merged: `✓ Merged #${pr.number}`,
+    open: `⧗ Merge 대기 #${pr.number}`,
+    draft: `✎ Draft #${pr.number}`,
+    closed: `⊘ 닫힘 #${pr.number}`,
+    ambiguous: '? 연결 확인',
+    none: 'PR 없음',
+  };
+  return { cls: full.cls, text: short[pr.state] };
+}
+
+/** WP PR 상태 배지. 이번 조회가 실패하면 이전 확인 상태 옆에 "확인 불가"를 붙인다 (완료로 추정하지 않음). */
+function WpPrBadge({ pr, testId, compact }: { pr: WpPrView; testId?: string; compact?: boolean }) {
+  const neverChecked = pr.state === 'none' && !!pr.error;
+  const b = neverChecked ? { cls: 'warn', text: '⚠ PR 확인 불가' } : compact ? wpPrShort(pr) : wpPrLabel(pr);
+  const title = [
+    pr.url,
+    pr.title,
+    pr.note,
+    pr.checkedAt ? `마지막 확인: ${fmtTime(pr.checkedAt)}` : '아직 확인에 성공한 적 없음',
+    pr.error ? `이번 확인 실패 (${fmtTime(pr.errorAt)}): ${pr.error}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  return (
+    <span className={`badge ${b.cls}`} title={title} data-testid={testId}>
+      {b.text}
+      {pr.error && !neverChecked && <span style={{ fontWeight: 400 }}> · ⚠ 확인 불가</span>}
+    </span>
+  );
+}
+
+/** 현재 브랜치에 계획 파일이 없는 완료 WP: 마지막으로 확인한 요약과 PR 링크만 보여 준다 (CT 내용은 만들지 않는다). */
+function CompletedSummary({ c, branch }: { c: CompletedWp; branch: string }) {
+  return (
+    <div data-testid="completed-summary">
+      <div className="title-row">
+        <h1>
+          <span className="ct-id">{c.id}</span>
+          {c.title}
+        </h1>
+        <WpPrBadge pr={c.pr} />
+      </div>
+      <div className="section">
+        <div className="body">
+          <dl className="kv">
+            <dt>PR</dt>
+            <dd>
+              {c.pr.url ? (
+                <a href="#" onClick={(e) => (e.preventDefault(), window.wf.openExternal(c.pr.url!))} data-testid="completed-pr-link">
+                  #{c.pr.number} {c.pr.title}
+                </a>
+              ) : (
+                `#${c.pr.number}`
+              )}
+            </dd>
+            <dt>Merge 시각</dt>
+            <dd>{fmtTime(c.pr.mergedAt) || '알 수 없음'}</dd>
+            <dt>작업 브랜치</dt>
+            <dd className="mono">{c.branch} → {c.base}</dd>
+            <dt>마지막 확인</dt>
+            <dd>{fmtTime(c.pr.checkedAt)}</dd>
+          </dl>
+          <p className="muted" data-testid="completed-noplan">
+            현재 브랜치({branch})에는 이 WP 계획 파일이 없어 CT 내용을 표시하지 않아요. 위 내용은 마지막으로 확인한 요약이에요.
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const PR_STATE_LABEL = (pr: NonNullable<PrView['existing']>) =>
+  pr.state === 'OPEN' ? (pr.isDraft ? 'Draft' : '열림') : pr.state === 'MERGED' ? 'Merged' : '닫힘';
+
+/** 접을 수 있는 상세 영역. 접혀 있어도 summary(파일 수·실패 수 등)는 머리글에 계속 보인다. */
+function Section(p: {
+  id: SectionId;
+  title: string;
+  collapsed: Set<SectionId>;
+  onToggle: (id: SectionId) => void;
+  summary?: React.ReactNode;
+  actions?: React.ReactNode;
+  testId?: string;
+  children: React.ReactNode;
+}) {
+  const closed = p.collapsed.has(p.id);
+  return (
+    <div className={`section ${closed ? 'collapsed' : ''}`} data-testid={p.testId} data-section={p.id}>
+      <div className="head">
+        <button className="fold" onClick={() => p.onToggle(p.id)} aria-expanded={!closed} data-testid={`fold-${p.id}`} title={closed ? '펼치기' : '접기'}>
+          {closed ? '▸' : '▾'}
+        </button>
+        <span className="sec-title" onClick={() => p.onToggle(p.id)} style={{ cursor: 'pointer' }}>{p.title}</span>
+        {p.summary}
+        <span className="spacer" />
+        {p.actions}
+      </div>
+      {!closed && p.children}
+    </div>
+  );
+}
+
+/** 경과 시간 mm:ss (1시간 이상이면 h:mm:ss) */
+export function fmtElapsed(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600);
+  const mm = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+  const ss = String(s % 60).padStart(2, '0');
+  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function fmtAgo(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s}초 전`;
+  if (s < 3600) return `${Math.floor(s / 60)}분 ${s % 60}초 전`;
+  return `${Math.floor(s / 3600)}시간 ${Math.floor((s % 3600) / 60)}분 전`;
+}
+
+/** 출력이 안 와도 멈춤·실패로 단정하지 않는다. 오래 조용하면 사실만 알린다. */
+const QUIET_HINT_MS = 120_000;
+
+/**
+ * 상단에 고정해 실제 실행 상태를 보여 준다. 화면 선택과는 별개로, 메인 프로세스가 알려 준 작업만 표시한다.
+ * 진행률은 근거가 없어 표시하지 않는다.
+ */
+export function ActivityBar(p: { list: Activity[]; now: number; onShow?: (a: Activity) => void; onCancel?: (a: Activity) => void; cancelBusy?: boolean }) {
+  if (!p.list.length) {
+    return (
+      <div className="activity idle" data-testid="activity" data-state="idle">
+        <span className="badge plain">○ 대기</span>
+        <span className="faint">앱에서 실행 중인 작업이 없어요.</span>
+      </div>
+    );
+  }
+  return (
+    <div className="activity" data-testid="activity" data-state="busy">
+      {p.list.map((a) => {
+        const quiet = a.lastOutputAt ?? a.startedAt;
+        return (
+          <div className="activity-item" key={a.id} data-testid={`activity-${a.kind}`}>
+            <span className="badge running">◐ {a.label}</span>
+            {a.wp && (
+              <span className="act-target">
+                {a.wp}
+                {a.target && ` / ${a.target === PACKAGE_SCOPE ? 'PR 준비' : a.target}`}
+              </span>
+            )}
+            {a.detail && <span className="mono faint">{a.detail}</span>}
+            <span data-testid="activity-elapsed">경과 {fmtElapsed(p.now - a.startedAt)}</span>
+            {(a.kind === 'claude' || a.kind === 'verify') && (
+              <span className="muted" data-testid="activity-output">
+                {a.lastOutputAt ? `마지막 출력 ${fmtAgo(p.now - a.lastOutputAt)}` : '아직 출력 없음'}
+              </span>
+            )}
+            {(a.kind === 'claude' || a.kind === 'verify') && p.now - quiet > QUIET_HINT_MS && (
+              <span className="faint">출력이 없어도 작업 중일 수 있어요</span>
+            )}
+            <span className="spacer" />
+            {p.onShow && a.wp && a.target && (
+              <button className="small" onClick={() => p.onShow!(a)} data-testid={`activity-show-${a.kind}`}>보기</button>
+            )}
+            {p.onCancel && a.cancellable && (
+              <button className="small danger" onClick={() => p.onCancel!(a)} disabled={p.cancelBusy} data-testid={`activity-cancel-${a.kind}`}>
+                {a.kind === 'claude' ? '중단' : '검증 중단'}
+              </button>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function Stepper(p: { label: string; value: number; min: number; max: number; def: number; onChange: (v: number) => void; testId: string }) {
+  return (
+    <span className="stepper" data-testid={p.testId}>
+      <span>{p.label}</span>
+      <button onClick={() => p.onChange(p.value - 1)} disabled={p.value <= p.min} aria-label={`${p.label} 작게`}>−</button>
+      <span className="val">{p.value}px</span>
+      <button onClick={() => p.onChange(p.value + 1)} disabled={p.value >= p.max} aria-label={`${p.label} 크게`}>＋</button>
+      <button className="small" style={{ marginLeft: 0 }} onClick={() => p.onChange(p.def)} disabled={p.value === p.def}>기본</button>
+    </span>
+  );
+}
+
 async function call<T>(p: Promise<IpcResult<T>>, onError: (m: string) => void): Promise<T | undefined> {
   const r = await p;
   if (!r.ok) {
@@ -56,7 +360,8 @@ async function call<T>(p: Promise<IpcResult<T>>, onError: (m: string) => void): 
 }
 
 function pickDefault(snap: Snapshot): Sel | null {
-  const pkg = snap.packages.find((p) => p.isCurrentBranch) ?? snap.packages[0];
+  const live = snap.packages.filter((p) => !p.merged);
+  const pkg = live.find((p) => p.isCurrentBranch) ?? live[0] ?? snap.packages.find((p) => p.isCurrentBranch) ?? snap.packages[0];
   if (!pkg) return null;
   if (pkg.allDone && pkg.isCurrentBranch) return { wp: pkg.id, ct: PACKAGE_SCOPE };
   const t = pkg.tasks.find((x) => x.state !== 'done') ?? pkg.tasks[pkg.tasks.length - 1];
@@ -93,7 +398,80 @@ export function App() {
   const [doctor, setDoctor] = useState<DoctorCheck[] | null>(null);
   const [doctorOpen, setDoctorOpen] = useState(false);
   const [doctorBusy, setDoctorBusy] = useState(false);
+  const [theme, setTheme] = useState<ThemeChoice>('system');
+  const [rebase, setRebase] = useState<RebaseState | null>(null);
+  const [stackStart, setStackStart] = useState<{ wp: string; plan?: StackStartPlan; loading: boolean } | null>(null);
+  const [rewrite, setRewrite] = useState<{ wp: string; plan: PushPlan } | null>(null);
+  const [restoreNotices, setRestoreNotices] = useState<string[]>([]);
+  // 하단 "완료한 WP" 묶음 펼침
+  const [completedOpen, setCompletedOpen] = useState(false);
+  const [prChecking, setPrChecking] = useState(false);
+  // "에디터에서 할 일" 카드 펼침 (사용자가 직접 바꾼 것만; 없으면 확인할 시점이고 미확인이면 펼침)과 이동 대상
+  const [guideOpen, setGuideOpen] = useState<Record<string, boolean>>({});
+  const [guideFocus, setGuideFocus] = useState<string | null>(null);
+  const [collapsed, setCollapsed] = useState<Set<SectionId>>(new Set());
+  const [fonts, setFonts] = useState<{ ui: number; code: number }>({ ui: FONT_LIMITS.ui.def, code: FONT_LIMITS.code.def });
+  const [viewOpen, setViewOpen] = useState(false);
+  // WP별로 마지막으로 확인한 PR 상태 (트리에서 PR 생성 여부를 보여 주는 데만 쓴다)
+  const [prSeen, setPrSeen] = useState<Record<string, PrView['existing']>>({});
+  const [activities, setActivities] = useState<Activity[]>([]);
+  // 브랜치 변경 패널: null이면 닫힘, view가 null이면 확인 중
+  const [branchPanel, setBranchPanel] = useState<{ view: BranchSwitchView | null } | null>(null);
+  const [now, setNow] = useState(Date.now());
+  // 선택 복원을 마친 저장소. 복원 전에는 선택을 저장하지 않는다.
+  const restoredRoot = useRef<string | null>(null);
   const logRef = useRef<HTMLDivElement>(null);
+
+  const applySettings = (st: LocalSettings) => {
+    setTheme(st.theme);
+    setFonts({ ui: st.uiFontSize, code: st.codeFontSize });
+    applyFonts(st);
+    if (st.notices.length) setRestoreNotices((prev) => [...prev, ...st.notices]);
+  };
+
+  /** 저장해 둔 펼침 상태를 복원한다. 지금 계획에 없는 WP는 무시한다. 저장한 적이 없으면 현재 브랜치 WP만 펼친다. */
+  const restoreView = (s: Snapshot, v: ViewState | undefined) => {
+    const ids = new Set(s.packages.map((p) => p.id));
+    setExpanded(new Set(v?.expanded ? v.expanded.filter((id) => ids.has(id)) : s.packages.filter((p) => p.isCurrentBranch).map((p) => p.id)));
+    setCompletedOpen(!!v?.completedOpen);
+    setCollapsed(new Set(v?.collapsed ?? []));
+  };
+
+  /** 저장해 둔 WP/CT 선택을 복원한다. 없어졌으면 해제하고 이유를 알린다. 작업 상태는 snapshot(Git)이 기준이다. */
+  const restoreSelection = async (s: Snapshot): Promise<Sel | null> => {
+    const st = await call(window.wf.settings(), setError);
+    restoreView(s, st?.view);
+    if (!st) return pickDefault(s);
+    applySettings(st);
+    const saved = st.selection;
+    if (!saved?.wp) return pickDefault(s);
+    const pkg = s.packages.find((p) => p.id === saved.wp);
+    const ok = pkg && saved.ct && (saved.ct === PACKAGE_SCOPE || pkg.tasks.some((t) => t.id === saved.ct));
+    if (ok) {
+      setExpanded((prev) => new Set(prev).add(pkg.id));
+      return { wp: saved.wp, ct: saved.ct! };
+    }
+    if (s.completed.some((c) => c.id === saved.wp)) return { wp: saved.wp, ct: PACKAGE_SCOPE };
+    const what = saved.ct ? `${saved.wp}/${saved.ct === PACKAGE_SCOPE ? 'PR 준비' : saved.ct}` : saved.wp;
+    setRestoreNotices((prev) => [...prev, `마지막으로 선택한 ${what}을(를) .workflow에서 찾을 수 없어 선택을 해제했어요.`]);
+    await window.wf.saveSelection(null);
+    return pickDefault(s);
+  };
+
+  const pickPath = async (kind: PathKind, clear: boolean) => {
+    const st = await call(clear ? window.wf.clearPath(kind) : window.wf.pickPath(kind), setError);
+    if (st) {
+      applySettings(st);
+      await runDoctor();
+      if (snap) await refresh();
+    }
+  };
+
+  const chooseTheme = async (t: ThemeChoice) => {
+    setTheme(t);
+    const st = await call(window.wf.setTheme(t), setError);
+    if (st) applySettings(st);
+  };
 
   const runDoctor = useCallback(async () => {
     setDoctorBusy(true);
@@ -131,22 +509,55 @@ export function App() {
       onClose={() => setDoctorOpen(false)}
       onFix={fix}
       onLink={(url) => window.wf.openExternal(url)}
+      onPath={pickPath}
     />
   );
+
+  /**
+   * 연결된 PR 상태를 GitHub에서 확인한다. 화면을 막지 않도록 기다리지 않고, 끝나면 목록만 다시 읽는다.
+   * 서비스가 중복 호출을 하나로 합친다. 조회 실패는 WP별 기록에 남고 오류 배너로 띄우지 않는다.
+   */
+  const startPrCheck = useCallback(() => {
+    setPrChecking(true);
+    window.wf
+      .checkPrs()
+      .then(async () => {
+        const s = await window.wf.snapshot();
+        if (s.ok && s.data) setSnap(s.data);
+      })
+      .finally(() => setPrChecking(false));
+  }, []);
 
   const refresh = useCallback(async () => {
     const s = await call(window.wf.snapshot(), setError);
     setLoaded(true);
     if (s === undefined) return;
     setSnap(s);
-    if (s) {
-      setExpanded((prev) => (prev.size ? prev : new Set(s.packages.filter((p) => p.isCurrentBranch).map((p) => p.id))));
-      setSel((prev) => {
-        if (prev && s.packages.some((p) => p.id === prev.wp && (prev.ct === PACKAGE_SCOPE || p.tasks.some((t) => t.id === prev.ct)))) return prev;
-        return pickDefault(s);
-      });
+    setActivities(s?.activities ?? []);
+    if (!s) {
+      // 저장소가 없어도 테마와 알림(손상 복구, 마지막 프로젝트 해제)은 반영한다.
+      if (restoredRoot.current !== '') {
+        restoredRoot.current = '';
+        const st = await call(window.wf.settings(), setError);
+        if (st) applySettings(st);
+      }
+      return;
     }
-  }, []);
+    if (restoredRoot.current !== s.root) {
+      const restored = await restoreSelection(s);
+      restoredRoot.current = s.root;
+      setSel(restored);
+      // 앱 시작 후 마지막 프로젝트를 복원하면 PR 상태를 확인한다.
+      startPrCheck();
+      return;
+    }
+    setSel((prev) => {
+      if (prev && s.packages.some((p) => p.id === prev.wp && (prev.ct === PACKAGE_SCOPE || p.tasks.some((t) => t.id === prev.ct)))) return prev;
+      // 계획이 없어도 완료 WP 요약은 계속 볼 수 있다.
+      if (prev && s.completed.some((c) => c.id === prev.wp)) return { wp: prev.wp, ct: PACKAGE_SCOPE };
+      return pickDefault(s);
+    });
+  }, [startPrCheck]);
 
   useEffect(() => {
     refresh();
@@ -183,6 +594,35 @@ export function App() {
     [refresh],
   );
 
+  // 다른 창에서 바꾼 테마·글자 설정을 반영한다.
+  useEffect(
+    () =>
+      window.wf.onSettings((st) => {
+        setTheme(st.theme);
+        setFonts({ ui: st.uiFontSize, code: st.codeFontSize });
+        applyFonts(st);
+      }),
+    [],
+  );
+
+  // 화면을 새로 그린 뒤에도 이번 실행의 로그를 보이도록 메인 프로세스의 로그로 채운다 (실시간 이벤트가 먼저 왔으면 그대로 둔다).
+  useEffect(() => {
+    if (!sel || sel.ct === PACKAGE_SCOPE) return;
+    const k = key(sel.wp, sel.ct);
+    window.wf.runLog(sel.wp, sel.ct).then((r) => {
+      if (r.ok && r.data.length) setLogs((prev) => (prev[k] ? prev : { ...prev, [k]: r.data.map((m) => m.event) }));
+    });
+  }, [sel?.wp, sel?.ct, snap?.root]);
+
+  // 실행 상태는 메인 프로세스가 알려 주는 값만 쓴다. 경과 시간 표시를 위해 실행 중일 때만 1초마다 다시 그린다.
+  useEffect(() => window.wf.onActivity(setActivities), []);
+  useEffect(() => {
+    if (!activities.length) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [activities.length]);
+
   const pkg: PackageView | undefined = useMemo(() => snap?.packages.find((p) => p.id === sel?.wp), [snap, sel]);
   const isPrSel = sel?.ct === PACKAGE_SCOPE;
   const task: TaskView | undefined = useMemo(() => (isPrSel ? undefined : pkg?.tasks.find((t) => t.id === sel?.ct)), [pkg, sel, isPrSel]);
@@ -198,10 +638,13 @@ export function App() {
     setPr(null);
     if (!sel || !snap) return;
     let alive = true;
+    // 계획이 없는 완료 WP(요약만 있음)는 PR 화면을 불러오지 않는다.
+    if (sel.ct === PACKAGE_SCOPE && !snap.packages.some((x) => x.id === sel.wp)) return;
     if (sel.ct === PACKAGE_SCOPE) {
       call(window.wf.prView(sel.wp), setError).then((v) => {
         if (!alive || !v) return;
         setPr(v);
+        setPrSeen((prev) => ({ ...prev, [sel.wp]: v.existing }));
         if (!prEdited.title) setPrTitle(v.title);
         if (!prEdited.body) setPrBody(v.body);
       });
@@ -263,9 +706,199 @@ export function App() {
         setLogs({});
         setLive({});
         setNotice(null);
-        setExpanded(new Set(s.packages.filter((p) => p.isCurrentBranch).map((p) => p.id)));
-        setSel(pickDefault(s));
+        setPrSeen({});
+        restoredRoot.current = null;
+        const restored = await restoreSelection(s);
+        restoredRoot.current = s.root;
+        setSel(restored);
+        startPrCheck();
       }
+    });
+
+  // 선택한 항목이 보이도록 그 WP를 펼친다.
+  useEffect(() => {
+    if (sel) setExpanded((prev) => (prev.has(sel.wp) ? prev : new Set(prev).add(sel.wp)));
+  }, [sel?.wp]);
+
+  // 선택이 바뀌면 저장소별로 저장한다 (복원이 끝난 뒤에만).
+  useEffect(() => {
+    if (!snap || restoredRoot.current !== snap.root) return;
+    window.wf.saveSelection(sel);
+  }, [sel, snap?.root]);
+
+  // 펼침 상태도 저장소별로 저장한다 (복원이 끝난 뒤에만).
+  useEffect(() => {
+    if (!snap || restoredRoot.current !== snap.root) return;
+    window.wf.saveView({ expanded: [...expanded], completedOpen, collapsed: [...collapsed] });
+  }, [expanded, completedOpen, collapsed, snap?.root]);
+
+  // 선택한 WP가 완료 영역으로 옮겨 가면 그 영역을 펼친다.
+  useEffect(() => {
+    if (!sel || !snap) return;
+    if (snap.completed.some((c) => c.id === sel.wp)) setCompletedOpen(true);
+  }, [sel, snap]);
+
+  /** 확인하지 않은 "에디터에서 할 일" (Merge된 WP 제외, 현재 선택과 무관) */
+  const guidePending = useMemo(
+    () =>
+      (snap?.packages ?? []).flatMap((p) =>
+        p.merged ? [] : (p.guide ?? []).filter((st) => st.due && !st.complete).map((st) => ({ wp: p.id, step: st })),
+      ),
+    [snap],
+  );
+
+  /** [에디터에서 할 일 보기]: 그 안내 카드가 있는 화면으로 이동해 카드를 펼친다. */
+  const showGuide = (wp: string, st: GuideStepView) => {
+    setExpanded((prev) => new Set(prev).add(wp));
+    setSel({ wp, ct: st.after ?? PACKAGE_SCOPE });
+    setGuideOpen((prev) => ({ ...prev, [`${wp}/${st.id}`]: true }));
+    setGuideFocus(`${wp}/${st.id}`);
+  };
+
+  useEffect(() => {
+    if (!guideFocus) return;
+    const [wp, id] = guideFocus.split('/');
+    const t = setTimeout(() => {
+      document.querySelector(`[data-testid="guide-${wp}-${id}"]`)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      setGuideFocus(null);
+    }, 200);
+    return () => clearTimeout(t);
+  }, [guideFocus, sel]);
+
+  const checkGuide = (wp: string, step: string, index: number, checked: boolean) =>
+    act(async () => {
+      await call(window.wf.checkGuide(wp, step, index, checked), setError);
+      await refresh();
+    });
+
+  const copyText = async (text: string) => {
+    if ((await call(window.wf.copyText(text), setError)) !== undefined) setNotice(`복사했어요: ${text}`);
+  };
+
+  /** 이 화면(CT 상세 또는 PR 준비)에 보여 줄 에디터 안내: 이 시점의 안내 + 이 단계를 막고 있는 안내 (파일 순서) */
+  const guideFor = (p: PackageView, ct: string): GuideStepView[] => {
+    const steps = p.guide ?? [];
+    if (ct === PACKAGE_SCOPE) return steps.filter((st) => st.beforePr || (st.due && !st.complete) || st.after === p.tasks[p.tasks.length - 1]?.id);
+    const idx = p.tasks.findIndex((t) => t.id === ct);
+    return steps.filter((st) => st.after === ct || (!!st.after && st.due && !st.complete && p.tasks.findIndex((t) => t.id === st.after) < idx));
+  };
+
+  /**
+   * 왼쪽 트리의 WP 하나. 모든 CT를 원래 파일 순서대로 보여 준다 (커밋 완료 CT는 Commit 해시를 함께 표시).
+   * completed(완료 WP 영역)면 시작·Stacked 버튼을 보여 주지 않는다.
+   */
+  const renderWp = (p: PackageView, completed: boolean) => {
+    const isSel = (t: TaskView) => sel?.wp === p.id && sel.ct === t.id;
+    const prSeenState = prSeen[p.id];
+    const showPr = p.pr && (p.pr.state !== 'none' || p.pr.error);
+    const ctRow = (t: TaskView, done: boolean) => (
+      <div
+        key={t.id}
+        className={`ct-row ${done ? 'done-row' : ''} ${isSel(t) ? 'sel' : ''}`}
+        onClick={() => setSel({ wp: p.id, ct: t.id })}
+        data-testid={`ct-${t.id}`}
+        aria-current={isSel(t) ? 'true' : undefined}
+        title={`${t.id} ${t.title}${t.hash ? `\nCommit ${t.hash.slice(0, 7)} ${t.subject ?? ''}` : ''}`}
+      >
+        <span className="label">
+          <span className="ct-id">{t.id}</span>
+          {t.title}
+        </span>
+        {done ? (
+          <span className="done-meta">
+            {t.hash && <span className="mono faint">{t.hash.slice(0, 7)}</span>}
+            <StateBadge t={t} />
+          </span>
+        ) : (
+          <StateBadge t={t} />
+        )}
+      </div>
+    );
+    return (
+      <div className={`wp ${completed ? 'wp-completed' : ''}`} key={p.id} data-testid={`wp-${p.id}`}>
+        <div className="wp-row" onClick={() => toggle(p.id)} aria-expanded={expanded.has(p.id)}>
+          <span className="icon">{expanded.has(p.id) ? '▾' : '▸'}</span>
+          <span className="wp-text">
+            <span className="wp-title" title={p.title}>{p.title}</span>
+            <span className="row" style={{ gap: '0.2rem 0.6rem' }}>
+              <span className="wp-id">{p.id}</span>
+              <span className="count" data-testid={`count-${p.id}`}>커밋 완료 {p.doneCount} / 전체 {p.tasks.length}</span>
+              {p.isCurrentBranch && <span className="badge plain">⎇ 현재 브랜치</span>}
+              {showPr && <WpPrBadge pr={p.pr!} testId={`wpstate-${p.id}`} />}
+              {!p.merged && (p.guide ?? []).some((st) => st.due && !st.complete) && (
+                <span className="badge warn" data-testid={`guidecount-${p.id}`} title="Unreal Editor에서 확인할 일이 남아 있어요">
+                  🛠 에디터 할 일 {(p.guide ?? []).filter((st) => st.due && !st.complete).length}
+                </span>
+              )}
+            </span>
+          </span>
+        </div>
+        {expanded.has(p.id) && (
+          <>
+            <div className="branch-note">
+              <span className="mono" title={p.branch}>{p.branch}</span>
+              {!completed && !p.merged && !p.isCurrentBranch && (
+                <button className="small" style={{ marginLeft: 0 }} onClick={() => startPackage(p.id)} disabled={!idle} data-testid={`start-${p.id}`}>
+                  {p.branchExists ? '브랜치로 전환' : '작업 시작'}
+                </button>
+              )}
+              {!completed && !p.merged && !p.branchExists && (
+                <button
+                  className="small"
+                  style={{ marginLeft: 0 }}
+                  onClick={() => openStackStart(p.id)}
+                  disabled={!idle}
+                  title="선행 PR이 병합되기 전에, 선행 브랜치를 임시 기반으로 이 WP를 시작해요"
+                  data-testid={`stack-start-${p.id}`}
+                >
+                  Start Stacked
+                </button>
+              )}
+              {p.stack && <StackBadge wp={p.id} s={p.stack} />}
+            </div>
+            {p.tasks.map((t) => ctRow(t, t.state === 'done'))}
+            <div
+              className={`ct-row pr-row ${sel?.wp === p.id && isPrSel ? 'sel' : ''}`}
+              onClick={() => setSel({ wp: p.id, ct: PACKAGE_SCOPE })}
+              data-testid={`pr-${p.id}`}
+            >
+              <span className="label">
+                ⇪ PR 준비
+                {p.pr?.checkedAt && <span className="faint" style={{ fontSize: '0.86em' }}> · 확인 {fmtTime(p.pr.checkedAt)}</span>}
+              </span>
+              {showPr ? (
+                <WpPrBadge pr={p.pr!} compact />
+              ) : prSeenState ? (
+                <span className={`badge ${prSeenState.state === 'OPEN' ? 'next' : prSeenState.state === 'MERGED' ? 'done' : 'plain'}`}>
+                  PR #{prSeenState.number} {PR_STATE_LABEL(prSeenState)}
+                </span>
+              ) : p.allDone ? (
+                <span className="badge plain">PR 전</span>
+              ) : (
+                <span className="badge pending">{p.tasks.length - p.doneCount}개 남음</span>
+              )}
+            </div>
+            {p.pr?.state === 'ambiguous' && p.pr.note && (
+              <div className="hidden-done warn-text" data-testid={`pr-note-${p.id}`}>
+                ? {p.pr.note}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    );
+  };
+
+  const changeFonts = async (f: { ui?: number; code?: number }) => {
+    const st = await call(window.wf.setFonts(f), setError);
+    if (st) applySettings(st);
+  };
+
+  const toggleSection = (id: SectionId) =>
+    setCollapsed((prev) => {
+      const n = new Set(prev);
+      n.has(id) ? n.delete(id) : n.add(id);
+      return n;
     });
 
   const startPackage = (wp: string) =>
@@ -289,14 +922,121 @@ export function App() {
       await refresh();
     });
 
+  /** Push 전에 방식을 확인한다. Rebase로 이력이 바뀌었으면 별도 승인 화면을 띄운다. */
   const push = (wp: string) =>
     act(async () => {
+      const plan = await call(window.wf.pushPlan(wp), setError);
+      if (!plan) return;
+      if (plan.mode === 'rewrite') {
+        setRewrite({ wp, plan });
+        return;
+      }
+      if (plan.mode === 'blocked') {
+        setError(plan.reasons.join('\n'));
+        return;
+      }
       const r = await call(window.wf.push(wp), setError);
       if (r) {
-        setNotice('Push했어요.');
+        setNotice(plan.mode === 'nothing' ? r.output : 'Push했어요.');
         setLastCommit(null);
       }
       await refresh();
+    });
+
+  const pushRewrite = (confirmPersonal: boolean) =>
+    rewrite &&
+    act(async () => {
+      const r = await call(window.wf.pushRewrite(rewrite.wp, rewrite.plan.remoteHash!, confirmPersonal), setError);
+      setRewrite(null);
+      await refresh();
+      if (r) setNotice(`이력 덮어쓰기 Push를 했어요 (원격 ${rewrite.plan.remoteHash!.slice(0, 7)} → ${rewrite.plan.localHash.slice(0, 7)}).`);
+    });
+
+  const openRebase = (wp: string, mode: RebaseMode = 'base') =>
+    act(async () => {
+      setRebase({ wp, mode, loading: true });
+      const plan = await call(window.wf.rebasePlan(wp, mode), setError);
+      setRebase(plan ? { wp, mode, plan, loading: false } : null);
+    });
+
+  /** [Start Stacked]: 선행 브랜치를 고르면 Stack Anchor와 선행 PR Commit을 다시 확인한다. */
+  const openStackStart = (wp: string, parent?: string) =>
+    act(async () => {
+      setStackStart((prev) => ({ wp, plan: prev?.wp === wp ? prev.plan : undefined, loading: true }));
+      const plan = await call(window.wf.stackStartPlan(wp, parent), setError);
+      setStackStart(plan ? { wp, plan, loading: false } : null);
+    });
+
+  const confirmStackStart = () =>
+    stackStart?.plan?.parent &&
+    stackStart.plan.anchor &&
+    act(async () => {
+      const { wp, parent, anchor } = stackStart.plan!;
+      const r = await call(window.wf.startStacked(wp, parent!, anchor!), setError);
+      setStackStart(null);
+      if (r) {
+        setNotice(r.message);
+        setExpanded((prev) => new Set(prev).add(wp));
+      }
+      const s = await call(window.wf.snapshot(), setError);
+      if (s) {
+        setSnap(s);
+        setSel(pickDefault(s));
+      }
+    });
+
+  const startRebase = () =>
+    rebase?.plan &&
+    act(async () => {
+      const pl = rebase.plan!;
+      const r = await call(window.wf.rebaseStart(rebase.wp, { headHash: pl.headHash, baseHash: pl.baseHash, upstream: pl.upstream }, rebase.mode), setError);
+      setRebase(null);
+      // 화면 상태(충돌 패널, 원격 표시)를 먼저 갱신한 뒤 결과를 알린다.
+      await refresh();
+      if (r) setNotice(r.message);
+    });
+
+  const rebaseStep = (kind: 'continue' | 'abort') =>
+    act(async () => {
+      const r = await call(kind === 'continue' ? window.wf.rebaseContinue() : window.wf.rebaseAbort(), setError);
+      await refresh();
+      if (r) setNotice(r.message);
+    });
+
+  const openBranches = async () => {
+    setBranchPanel({ view: null });
+    const v = await call(window.wf.branches(), setError);
+    setBranchPanel(v ? { view: v } : null);
+  };
+
+  /** 브랜치 전환 후 계획·상태를 다시 읽고, 선택이 사라졌으면 이유를 알린다. */
+  const switchBranch = (name: string) =>
+    act(async () => {
+      const r = await call(window.wf.switchBranch(name), setError);
+      if (!r) {
+        await openBranches();
+        return;
+      }
+      setBranchPanel(null);
+      const before = sel;
+      const s = await call(window.wf.snapshot(), setError);
+      if (!s) return;
+      setSnap(s);
+      setActivities(s.activities);
+      const pkgAfter = before && s.packages.find((p) => p.id === before.wp);
+      const stillThere = pkgAfter && (before!.ct === PACKAGE_SCOPE || pkgAfter.tasks.some((t) => t.id === before!.ct));
+      // 계획이 사라진 브랜치여도 완료 WP는 마지막 확인 요약으로 계속 보여 준다.
+      const keepSummary = !!before && !stillThere && s.completed.some((c) => c.id === before.wp);
+      const next = stillThere ? before : keepSummary ? { wp: before!.wp, ct: PACKAGE_SCOPE } : pickDefault(s);
+      setSel(next);
+      const cur = s.packages.find((p) => p.isCurrentBranch);
+      if (cur) setExpanded((prev) => new Set(prev).add(cur.id));
+      const notes = [r.message];
+      if (!s.packages.length) notes.push('이 브랜치에는 .workflow 계획이 없어요.');
+      else if (keepSummary) notes.push(`이 브랜치에는 ${before!.wp} 계획이 없어 마지막으로 확인한 완료 요약을 보여요.`);
+      else if (before && !stillThere) notes.push(`선택했던 ${before.wp}/${before.ct === PACKAGE_SCOPE ? 'PR 준비' : before.ct}이(가) 이 브랜치의 계획에 없어 선택을 바꿨어요.`);
+      if (!cur && s.packages.length) notes.push('이 브랜치는 어떤 WP의 작업 브랜치도 아니에요. 작업을 실행하려면 WP 브랜치로 전환하세요.');
+      setNotice(notes.join(' '));
     });
 
   const fetchRemote = () =>
@@ -382,6 +1122,13 @@ export function App() {
       return n;
     });
 
+  const noticeBanner = restoreNotices.length > 0 && (
+    <div className="banner warn" data-testid="restore-notices">
+      <span className="grow">{restoreNotices.join('\n')}</span>
+      <button onClick={() => setRestoreNotices([])}>닫기</button>
+    </div>
+  );
+
   if (!loaded) return null;
 
   if (!snap) {
@@ -389,12 +1136,14 @@ export function App() {
       <div className="app" style={{ gridTemplateRows: 'auto 1fr' }}>
         <div>
           {error && <div className="banner error"><span className="grow">{error}</span></div>}
+          {noticeBanner}
           {doctorPanel}
         </div>
         <div className="empty">
-          <div style={{ fontSize: 15, color: 'var(--text)' }}>작업할 Git 저장소를 선택하세요</div>
+          <div style={{ fontSize: '1.1rem', color: 'var(--text)' }}>작업할 Git 저장소를 선택하세요</div>
           <div>저장소의 <span className="mono">.workflow/</span> 파일에서 Work Package를 읽어요.</div>
           <button className="primary" onClick={openRepo} data-testid="open-repo">저장소 선택</button>
+          <ThemeSwitch value={theme} onChange={chooseTheme} />
           {!doctorOpen && <button onClick={() => (setDoctorOpen(true), runDoctor())}>환경 점검</button>}
         </div>
       </div>
@@ -402,7 +1151,7 @@ export function App() {
   }
 
   const running = !!snap.running;
-  const idle = !busy && !running && !snap.verifying;
+  const idle = !busy && !running && !snap.verifying && !snap.gitOp && activities.length === 0;
   const currentPkg = snap.packages.find((p) => p.isCurrentBranch);
   const rv = snap.remote;
   const manualItems = (isPrSel ? pr?.verify.items : task?.verify)?.filter((i) => i.kind === 'manual') ?? [];
@@ -415,15 +1164,22 @@ export function App() {
     <div className="app">
       <div className="topbar">
         <span className="repo" title={snap.root}>{snap.root.split(/[\\/]/).pop()}</span>
-        <span className="mono muted">⎇ {snap.branch}</span>
+        <span className="branch">
+          <span className="mono muted" title={snap.branch} data-testid="current-branch">⎇ {snap.branch}</span>
+          <button className="small" style={{ marginLeft: 0 }} onClick={() => (branchPanel ? setBranchPanel(null) : openBranches())} disabled={busy} data-testid="branch-open">
+            브랜치 변경
+          </button>
+        </span>
         <span className="pill">{snap.mode === 'team' ? 'team' : 'solo'}</span>
         <span className="spacer" />
         {currentPkg && rv && (
           <span className="chip" data-testid="remote">
-            <span className={`dot ${!rv.hasRemote || rv.behind ? 'bad' : rv.ahead || !rv.remoteBranch ? 'warn' : ''}`} />
+            <span className={`dot ${!rv.hasRemote || (rv.behind && !rv.rewriteNeeded) ? 'bad' : rv.rewriteNeeded || rv.ahead || !rv.remoteBranch ? 'warn' : ''}`} />
             {!rv.hasRemote
               ? `원격 ${rv.remote} 없음`
-              : rv.behind
+              : rv.rewriteNeeded
+                ? '이력 덮어쓰기 Push 필요'
+                : rv.behind
                 ? `원격에 새 Commit ${rv.behind}`
                 : rv.ahead
                   ? `Push 필요 ${rv.ahead}`
@@ -435,20 +1191,41 @@ export function App() {
         {currentPkg && rv?.hasRemote && (
           <>
             <button onClick={fetchRemote} disabled={!idle}>원격 확인</button>
-            {rv.ahead > 0 && (
+            {currentPkg.stack && currentPkg.stack.state !== 'rebased' ? (
+              <>
+                <StackBadge wp={`top-${currentPkg.id}`} s={currentPkg.stack} />
+                <button
+                  onClick={() => openRebase(currentPkg.id, 'parent')}
+                  disabled={!idle}
+                  className={currentPkg.stack.state === 'parent-updated' ? 'primary' : undefined}
+                  data-testid="stack-update"
+                  title={`Fetch 후 선행 브랜치 ${currentPkg.stack.parent}의 새 Commit 위로 구현 Commit만 옮겨요 (승인 후 Rebase)`}
+                >
+                  Update from Parent
+                </button>
+                <button
+                  onClick={() => openRebase(currentPkg.id, 'target')}
+                  disabled={!idle}
+                  className={currentPkg.stack.state === 'ready' ? 'primary' : undefined}
+                  data-testid="stack-target"
+                  title={`선행 PR이 병합되면 Stack Anchor 이후 구현 Commit만 ${rv.remote}/${currentPkg.stack.target} 위로 옮겨요`}
+                >
+                  Rebase onto Target
+                </button>
+              </>
+            ) : (
+              <button onClick={() => openRebase(currentPkg.id)} disabled={!idle} data-testid="rebase-open" title={`Fetch 후 최신 ${rv.remote}/${currentPkg.base}를 이 브랜치에 반영해요 (승인 후 Rebase)`}>
+                최신 base 반영
+              </button>
+            )}
+            {(rv.ahead > 0 || rv.rewriteNeeded) && (
               <button onClick={() => push(currentPkg.id)} disabled={!idle} title={`git push -u ${rv.remote} ${currentPkg.branch}`} data-testid="push-top">
                 Push
               </button>
             )}
           </>
         )}
-        <span className="chip" title={snap.claudeExe ?? snap.claudeError}>
-          <span className={`dot ${snap.claudeError ? 'bad' : ''}`} />Claude
-        </span>
-        <span className="chip" title={snap.ghExe ?? 'GitHub CLI(gh)를 찾지 못했어요'}>
-          <span className={`dot ${snap.ghExe ? '' : 'warn'}`} />gh
-        </span>
-        <button onClick={() => (doctorOpen ? setDoctorOpen(false) : (setDoctorOpen(true), runDoctor()))} disabled={doctorBusy} data-testid="doctor-toggle">
+        <button title={`Claude: ${snap.claudeExe ?? snap.claudeError}\ngh: ${snap.ghExe ?? '없음'}`} onClick={() => (doctorOpen ? setDoctorOpen(false) : (setDoctorOpen(true), runDoctor()))} disabled={doctorBusy} data-testid="doctor-toggle">
           <span className={`dot ${!doctor ? 'warn' : doctor.some((c) => c.status === 'fail') ? 'bad' : doctor.some((c) => c.status === 'warn') ? 'warn' : ''}`} style={{ display: 'inline-block', marginRight: 6 }} />
           환경 점검
         </button>
@@ -456,11 +1233,53 @@ export function App() {
           <span className={`dot ${snap.clean ? '' : 'warn'}`} />
           {snap.clean ? '작업 트리 깨끗' : `미커밋 변경 ${snap.dirtyFiles.length}`}
         </span>
+        <ThemeSwitch value={theme} onChange={chooseTheme} />
+        <button onClick={() => setViewOpen((v) => !v)} aria-expanded={viewOpen} data-testid="view-toggle">글자 크기</button>
         <button onClick={openRepo} disabled={!idle}>저장소 변경</button>
       </div>
 
       <div>
+        <ActivityBar
+          list={activities}
+          now={now}
+          onShow={(a) => a.wp && a.target && setSel({ wp: a.wp, ct: a.target })}
+          onCancel={(a) => (a.kind === 'claude' ? cancel() : cancelVerify())}
+        />
+        {viewOpen && (
+          <div className="view-settings" data-testid="view-settings">
+            <Stepper label="일반 글자" value={fonts.ui} {...FONT_LIMITS.ui} onChange={(v) => changeFonts({ ui: v })} testId="font-ui" />
+            <Stepper label="코드·Diff·로그" value={fonts.code} {...FONT_LIMITS.code} onChange={(v) => changeFonts({ code: v })} testId="font-code" />
+            <span className="faint">이 PC에만 저장돼요.</span>
+            <span className="spacer" />
+            <button onClick={() => setViewOpen(false)}>닫기</button>
+          </div>
+        )}
         {doctorPanel}
+        {branchPanel && <BranchPanel view={branchPanel.view} busy={busy} onSwitch={switchBranch} onRecheck={openBranches} onClose={() => setBranchPanel(null)} />}
+        {snap.gitOp && <GitOpPanel op={snap.gitOp} stacked={snap.packages.find((x) => x.stack?.state === 'conflict')?.stack} busy={busy} onContinue={() => rebaseStep('continue')} onAbort={() => rebaseStep('abort')} onRefresh={() => act(refresh)} />}
+        {rebase && !snap.gitOp && <RebasePanel state={rebase} busy={busy} onStart={startRebase} onRecheck={() => openRebase(rebase.wp, rebase.mode)} onClose={() => setRebase(null)} />}
+        {stackStart && (
+          <StackStartPanel
+            state={stackStart}
+            busy={busy}
+            onPick={(parent) => openStackStart(stackStart.wp, parent)}
+            onStart={confirmStackStart}
+            onClose={() => setStackStart(null)}
+          />
+        )}
+        {rewrite && <RewritePanel plan={rewrite.plan} busy={busy} onPush={pushRewrite} onClose={() => setRewrite(null)} />}
+        {guidePending.length > 0 && (
+          <div className="banner warn" data-testid="guide-pending">
+            <span className="grow">
+              🛠 Unreal Editor에서 확인할 일 {guidePending.length}개가 남아 있어요:{' '}
+              {guidePending.map((g) => `${g.wp} ${g.step.id} ${g.step.title}${g.step.blocks ? ` (확인 전까지 ${g.step.blocks} 막음)` : ''}`).join(' · ')}
+            </span>
+            <button onClick={() => showGuide(guidePending[0].wp, guidePending[0].step)} data-testid="guide-show">
+              에디터에서 할 일 보기
+            </button>
+          </div>
+        )}
+        {noticeBanner}
         {error && (
           <div className="banner error" data-testid="error">
             <span className="grow">{error}</span>
@@ -489,56 +1308,64 @@ export function App() {
       <div className="main">
         <div className="tree">
           <div className="tree-head">
-            <span>Work Package</span>
-            <button onClick={() => act(refresh)} disabled={busy} title=".workflow 다시 읽기">새로고침</button>
+            <span className="title">Work Package</span>
+            <button onClick={() => setExpanded(new Set(snap.packages.map((p) => p.id)))} data-testid="expand-all" title="모든 WP 펼치기">전체 펼치기</button>
+            <button onClick={() => setExpanded(new Set())} data-testid="collapse-all" title="모든 WP 접기">전체 접기</button>
+            <button
+              onClick={() => {
+                act(refresh);
+                startPrCheck();
+              }}
+              disabled={busy}
+              title=".workflow를 다시 읽고 연결된 PR 상태를 GitHub에서 확인해요"
+              data-testid="tree-refresh"
+            >
+              새로고침
+            </button>
+            {(prChecking || snap.prChecking) && <span className="faint" data-testid="pr-checking">PR 확인 중…</span>}
           </div>
           {snap.packages.length === 0 && <div className="faint" style={{ padding: 6 }}>.workflow/changes에 Work Package가 없어요.</div>}
-          {snap.packages.map((p) => (
-            <div className="wp" key={p.id}>
-              <div className="wp-row" onClick={() => toggle(p.id)}>
-                <span className="icon">{expanded.has(p.id) ? '▾' : '▸'}</span>
-                <span className="label">{p.id} {p.title}</span>
-                <span className="count">{p.doneCount}/{p.tasks.length}</span>
+          {snap.packages.filter((p) => !p.merged).map((p) => renderWp(p, false))}
+          {snap.completed.length > 0 && (
+            <div className="completed-area" data-testid="completed-area">
+              <div className="wp-row completed-head" onClick={() => setCompletedOpen((v) => !v)} aria-expanded={completedOpen} data-testid="completed-toggle">
+                <span className="icon">{completedOpen ? '▾' : '▸'}</span>
+                <span className="wp-text">
+                  <span className="wp-title">✓ 완료한 WP ({snap.completed.length})</span>
+                  <span className="count">PR Merge가 확인된 WP</span>
+                </span>
               </div>
-              {expanded.has(p.id) && (
-                <>
-                  <div className="branch-note">
-                    <span className="mono">{p.branch}</span>
-                    {!p.isCurrentBranch && (
-                      <button className="small" onClick={() => startPackage(p.id)} disabled={!idle} data-testid={`start-${p.id}`}>
-                        {p.branchExists ? '브랜치로 전환' : '작업 시작'}
-                      </button>
-                    )}
-                  </div>
-                  {p.tasks.map((t) => (
+              {completedOpen &&
+                snap.completed.map((c) => {
+                  const p = snap.packages.find((x) => x.id === c.id);
+                  if (p) return renderWp(p, true);
+                  return (
                     <div
-                      key={t.id}
-                      className={`ct-row ${sel?.wp === p.id && sel.ct === t.id ? 'sel' : ''}`}
-                      onClick={() => setSel({ wp: p.id, ct: t.id })}
-                      data-testid={`ct-${t.id}`}
+                      key={c.id}
+                      className={`ct-row completed-row ${sel?.wp === c.id ? 'sel' : ''}`}
+                      onClick={() => setSel({ wp: c.id, ct: PACKAGE_SCOPE })}
+                      data-testid={`completed-${c.id}`}
+                      title="현재 브랜치에는 이 WP 계획이 없어요. 마지막으로 확인한 요약을 보여 줘요."
                     >
-                      <span className={`icon s-${t.state}`}>{STATE_ICON[t.state]}</span>
-                      <span className="label" title={`${t.id} ${t.title}`}>{t.id} {t.title}</span>
-                      {t.hash ? <span className="hash">{t.hash.slice(0, 7)}</span> : t.state !== 'pending' && <span className="tag">{STATE_LABEL[t.state]}</span>}
+                      <span className="label">
+                        <span className="ct-id">{c.id}</span>
+                        {c.title}
+                        <span className="faint" style={{ display: 'block', fontSize: '0.86em' }}>
+                          PR #{c.pr.number} · Merge {fmtTime(c.pr.mergedAt)} · 계획 없음
+                        </span>
+                      </span>
+                      <WpPrBadge pr={c.pr} compact />
                     </div>
-                  ))}
-                  <div
-                    className={`ct-row pr-row ${sel?.wp === p.id && isPrSel ? 'sel' : ''}`}
-                    onClick={() => setSel({ wp: p.id, ct: PACKAGE_SCOPE })}
-                    data-testid={`pr-${p.id}`}
-                  >
-                    <span className={`icon ${p.allDone ? 's-next' : 's-pending'}`}>⇪</span>
-                    <span className="label">PR 준비</span>
-                    {!p.allDone && <span className="hash">{p.tasks.length - p.doneCount}개 남음</span>}
-                  </div>
-                </>
-              )}
+                  );
+                })}
             </div>
-          ))}
+          )}
         </div>
 
         <div className="detail">
-          {!pkg || !sel ? (
+          {sel && !pkg && snap.completed.some((c) => c.id === sel.wp) ? (
+            <CompletedSummary c={snap.completed.find((c) => c.id === sel.wp)!} branch={snap.branch} />
+          ) : !pkg || !sel ? (
             <div className="empty">왼쪽에서 Commit Task를 선택하세요.</div>
           ) : isPrSel ? (
             <PrPanel
@@ -557,6 +1384,8 @@ export function App() {
                 setPrEdited((e) => ({ ...e, body: true }));
               }}
               onDraft={setPrDraft}
+              collapsed={collapsed}
+              onToggle={toggleSection}
               live={live[selKey]}
               verifying={verifyingHere}
               canVerify={idle && pkg.isCurrentBranch && pkg.allDone && snap.clean}
@@ -564,21 +1393,82 @@ export function App() {
               onCancelVerify={cancelVerify}
               manualChecked={manualChecked}
               onToggleManual={toggleManual}
+              guide={
+                <GuideCards
+                  wp={pkg.id}
+                  steps={guideFor(pkg, PACKAGE_SCOPE)}
+                  merged={pkg.merged}
+                  open={guideOpen}
+                  onToggle={(k, o) => setGuideOpen((prev) => ({ ...prev, [k]: o }))}
+                  onCheck={(step, i, c) => checkGuide(pkg.id, step, i, c)}
+                  onCopy={copyText}
+                  busy={busy}
+                />
+              }
             />
           ) : !task ? (
             <div className="empty">왼쪽에서 Commit Task를 선택하세요.</div>
           ) : (
             <>
               <div className="title-row">
-                <h1>{task.id} {task.title}</h1>
-                <span className={`pill ${task.state}`}>{STATE_LABEL[task.state]}</span>
-                {task.hash && <span className="mono muted">{task.hash.slice(0, 7)} {task.subject}</span>}
+                <h1>
+                  <span className="ct-id">{task.id}</span>
+                  {task.title}
+                </h1>
+                <StateBadge t={task} />
               </div>
+              <div className="sub-row">
+                <span>{pkg.id} {pkg.title}</span>
+                {task.hash && (
+                  <span title={task.subject}>
+                    Commit <span className="mono">{task.hash.slice(0, 7)}</span>
+                  </span>
+                )}
+              </div>
+
+              <GuideCards
+                wp={pkg.id}
+                steps={guideFor(pkg, task.id)}
+                merged={pkg.merged}
+                open={guideOpen}
+                onToggle={(k, o) => setGuideOpen((prev) => ({ ...prev, [k]: o }))}
+                onCheck={(step, i, c) => checkGuide(pkg.id, step, i, c)}
+                onCopy={copyText}
+                busy={busy}
+              />
+
+              {task.lost && (
+                <div className="section lost-section" data-testid="lost">
+                  <div className="body">
+                    <p className="warn-text" style={{ marginTop: 0 }}><strong>? {LOST_TEXT}</strong></p>
+                    <p>
+                      Rebase 전에는 <span className="mono">{task.lost.hash.slice(0, 7)}</span>로 완료였지만, 지금 작업 브랜치와 {pkg.base}에서 이 CT의
+                      Workflow-Package·Workflow-Task trailer Commit을 찾지 못했어요. 코드가 비슷해도 자동으로 완료 처리하지 않아요.
+                    </p>
+                    <p className="muted">복구 방법 (터미널에서 직접, 둘 중 하나). 앱은 이 작업을 대신 실행하거나 자동으로 완료 처리하지 않아요.</p>
+                    <ul data-testid="lost-guide">
+                      <li>
+                        <strong>완료 기록만 다시 남기기 (빈 trailer Commit)</strong> — 실제 코드가 이 CT의 완료 조건을 충족하는지 사람이 직접 확인한 뒤에만 쓰세요.
+                        차단을 없애려는 용도로 쓰면 안 돼요. 확인 없이 만들면 구현되지 않은 작업이 완료로 기록돼요.
+                        <div className="mono">git commit --allow-empty -m "{task.id}: {task.title} (완료 조건 확인)" --trailer "Workflow-Package: {pkg.id}" --trailer "Workflow-Task: {task.id}"</div>
+                      </li>
+                      <li>
+                        <strong>Rebase 되돌리기 (Rebase 전 HEAD로)</strong> — Rebase 뒤에 만든 Commit은 현재 브랜치 이력에서 빠질 수 있어요.
+                        먼저 현재 HEAD를 백업하고 이후 Commit을 확인하세요. 기존 wf-backup 브랜치가 최신 작업까지 담고 있다고 가정하지 마세요.
+                        <div className="mono">git branch wf-manual-backup/{pkg.branch} HEAD</div>
+                        <div className="mono">git log --oneline {task.lost.origHead.slice(0, 12)}..HEAD</div>
+                        <div className="mono">git reset --keep {task.lost.origHead}</div>
+                      </li>
+                    </ul>
+                  </div>
+                </div>
+              )}
 
               {lastCommit && (
                 <div className="section" data-testid="committed">
                   <div className="body row">
-                    <span>✓ {lastCommit.ct} Commit 완료 <span className="mono">{lastCommit.hash.slice(0, 7)}</span></span>
+                    <span className="badge done">✓ {lastCommit.ct} 커밋 완료</span>
+                    <span className="mono faint">{lastCommit.hash.slice(0, 7)}</span>
                     {rv?.hasRemote && rv.ahead > 0 ? (
                       <>
                         <span className="muted">· Push하지 않았어요{snap.mode === 'team' ? ' (team 모드는 Push 후 다음 작업 실행)' : ''}</span>
@@ -591,8 +1481,19 @@ export function App() {
                 </div>
               )}
 
-              <div className="section">
-                <div className="head">작업 정의 <span className="mono faint">{task.file}</span></div>
+              <Section
+                id="def"
+                title="작업 정의"
+                collapsed={collapsed}
+                onToggle={toggleSection}
+                summary={
+                  <span className="faint">
+                    허용 경로 {task.allow.length + (task.session?.extraAllow.length ?? 0)} · 검증 {task.verify.length}
+                    {task.session?.extraAllow.length ? <span className="warn-text"> · ! 추가 허용 {task.session.extraAllow.length}</span> : null}
+                  </span>
+                }
+                actions={<span className="mono faint">{task.file}</span>}
+              >
                 <div className="body">
                   <dl className="kv">
                     <dt>목표</dt>
@@ -624,16 +1525,37 @@ export function App() {
                     )}
                   </dl>
                 </div>
-              </div>
+              </Section>
 
               {(taskLog.length > 0 || task.state === 'running') && (
-                <div className="section">
-                  <div className="head">
-                    Claude 실행
-                    {task.session && <span className="mono faint">세션 {task.session.sessionId.slice(0, 8)} · {task.session.runs}회</span>}
-                    <span className="spacer" />
-                    {task.state === 'running' && <button className="danger" onClick={cancel} data-testid="cancel">중단</button>}
-                  </div>
+                <Section
+                  id="log"
+                  title="Claude 실행 로그"
+                  collapsed={collapsed}
+                  onToggle={toggleSection}
+                  testId="log-section"
+                  summary={
+                    <>
+                      {task.state === 'running' ? (
+                        <span className="badge running">◐ 실행 중</span>
+                      ) : lastDone ? (
+                        <span className={`badge ${lastDone.outcome === 'success' ? 'done' : lastDone.outcome === 'cancelled' ? 'warn' : 'fail'}`}>
+                          {lastDone.outcome === 'success' ? '✓' : lastDone.outcome === 'cancelled' ? '!' : '✕'} {OUTCOME_LABEL[lastDone.outcome]}
+                        </span>
+                      ) : null}
+                      {lastDone && lastDone.denials.length > 0 && <span className="badge warn">! 거부 {lastDone.denials.length}</span>}
+                      {task.session && <span className="mono faint">세션 {task.session.sessionId.slice(0, 8)} · {task.session.runs}회</span>}
+                    </>
+                  }
+                  actions={
+                    <>
+                      <button className="small" onClick={() => window.wf.openViewer('log', pkg.id, task.id)} data-testid="open-log-window" title="실행 로그를 읽기 전용 별도 창으로 봐요">
+                        별도 창으로 보기
+                      </button>
+                      {task.state === 'running' && <button className="danger" onClick={cancel} data-testid="cancel">중단</button>}
+                    </>
+                  }
+                >
                   <div className="body">
                     <div className="log" ref={logRef} data-testid="log">
                       {taskLog.map((e, i) => <LogLine key={i} e={e} />)}
@@ -664,15 +1586,36 @@ export function App() {
                       </div>
                     )}
                   </div>
-                </div>
+                </Section>
               )}
 
               {task.state === 'review' && (
-                <div className="section" data-testid="changes">
-                  <div className="head">
-                    변경 검토
-                    {changes && <span className="faint">파일 {changes.files.length}</span>}
-                  </div>
+                <Section
+                  id="diff"
+                  title="변경 검토 (Diff)"
+                  collapsed={collapsed}
+                  onToggle={toggleSection}
+                  testId="changes"
+                  summary={
+                    changes && (
+                      <>
+                        <span className="faint" data-testid="changes-count">변경 파일 {changes.files.length}</span>
+                        {changes.files.some((f) => f.category === 'protected') && (
+                          <span className="badge fail">✕ 보호 경로 {changes.files.filter((f) => f.category === 'protected').length}</span>
+                        )}
+                        {changes.files.some((f) => f.category === 'outOfScope') && (
+                          <span className="badge warn">! 범위 밖 {changes.files.filter((f) => f.category === 'outOfScope').length}</span>
+                        )}
+                        {changes.files.some((f) => f.binary) && <span className="badge warn">! 바이너리 {changes.files.filter((f) => f.binary).length}</span>}
+                      </>
+                    )
+                  }
+                  actions={
+                    <button className="small" onClick={() => window.wf.openViewer('diff', pkg.id, task.id)} data-testid="open-diff-window" title="Diff를 읽기 전용 별도 창으로 봐요">
+                      별도 창으로 보기
+                    </button>
+                  }
+                >
                   {!changes ? (
                     <div className="diff-empty">변경을 불러오는 중…</div>
                   ) : (
@@ -695,11 +1638,13 @@ export function App() {
                       </div>
                     </>
                   )}
-                </div>
+                </Section>
               )}
 
               {task.state === 'review' && (task.verify.length > 0 || changes) && (
                 <VerifyPanel
+                  collapsed={collapsed}
+                  onToggle={toggleSection}
                   title="검증"
                   view={changes?.verify}
                   live={live[selKey]}
@@ -771,6 +1716,7 @@ export function App() {
 
       <NextBar
         snap={snap}
+        selWp={sel?.wp}
         pkg={pkg}
         task={task}
         isPr={isPrSel}
@@ -781,13 +1727,445 @@ export function App() {
         changes={changes}
         commitDisabled={commitDisabled}
         manualOk={manualOk}
-        prTitleOk={!!prTitle.trim()}
+        prTitleOk={checkPrTitle(prTitle, pr?.titleRule).ok}
         onStartPackage={startPackage}
         onPush={push}
         onRun={run}
         onCommit={commit}
         onCreatePr={createPr}
       />
+    </div>
+  );
+}
+
+/** 로컬 브랜치 전환. 차단 사유(실행 중, 미커밋 변경, 진행 중 Git 작업)가 있으면 이유와 파일을 보여 주고 막는다. */
+function BranchPanel(p: { view: BranchSwitchView | null; busy: boolean; onSwitch: (name: string) => void; onRecheck: () => void; onClose: () => void }) {
+  const v = p.view;
+  const [pick, setPick] = useState<string | null>(null);
+  const target = pick ?? '';
+  return (
+    <div className="doctor" data-testid="branch-panel">
+      <div className="row">
+        <strong>브랜치 변경</strong>
+        <span className="faint">로컬 브랜치로만 전환해요. 브랜치 생성·삭제나 자동 stash는 하지 않아요.</span>
+        <span className="spacer" />
+        <button onClick={p.onRecheck} disabled={p.busy}>다시 확인</button>
+        <button onClick={p.onClose} disabled={p.busy}>닫기</button>
+      </div>
+      {!v ? (
+        <div className="faint">브랜치를 확인하는 중…</div>
+      ) : (
+        <>
+          {v.blockers.length > 0 && (
+            <div className="err-text" data-testid="branch-blockers">
+              {v.blockers.map((b) => (
+                <div key={b}>✕ {b}</div>
+              ))}
+              {v.dirtyFiles.length > 0 && (
+                <ul className="plain mono" data-testid="branch-dirty">
+                  {v.dirtyFiles.slice(0, 20).map((f) => (
+                    <li key={f}>{f}</li>
+                  ))}
+                  {v.dirtyFiles.length > 20 && <li>… 외 {v.dirtyFiles.length - 20}개</li>}
+                </ul>
+              )}
+            </div>
+          )}
+          <div className="branch-list" role="radiogroup" aria-label="로컬 브랜치">
+            {v.branches.map((b) => (
+              <label key={b.name} className={`check branch-item ${b.name === v.current ? 'current' : ''}`}>
+                <input
+                  type="radio"
+                  name="branch"
+                  checked={target === b.name}
+                  disabled={b.name === v.current}
+                  onChange={() => setPick(b.name)}
+                  data-testid={`branch-${b.name}`}
+                />
+                <span className="mono">{b.name}</span>
+                {b.name === v.current && <span className="badge plain">⎇ 현재</span>}
+                {b.wp && <span className="faint">{b.wp}</span>}
+              </label>
+            ))}
+          </div>
+          <div className="row">
+            <span className="faint">전환 후 계획·CT 상태·검증 결과를 그 브랜치 기준으로 다시 읽어요.</span>
+            <span className="spacer" />
+            <button className="primary" onClick={() => p.onSwitch(target)} disabled={p.busy || !target || v.blockers.length > 0} data-testid="branch-switch">
+              {target ? `${target}(으)로 전환` : '브랜치를 고르세요'}
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+const REBASE_TITLE: Record<RebaseMode, string> = {
+  base: '최신 base 반영 (Rebase)',
+  parent: 'Update from Parent (선행 브랜치 갱신 반영)',
+  target: 'Rebase onto Target (구현 Commit만 최종 대상으로)',
+};
+
+function RebasePanel(p: { state: RebaseState; busy: boolean; onStart: () => void; onRecheck: () => void; onClose: () => void }) {
+  const plan = p.state.plan;
+  const mode = p.state.mode;
+  return (
+    <div className="doctor" data-testid="rebase-panel">
+      <div className="row">
+        <strong>{REBASE_TITLE[mode]}</strong>
+        {plan && <span className="mono faint">{plan.branch} ← {plan.baseRef} {plan.baseHash.slice(0, 7)}</span>}
+        <span className="spacer" />
+        <button onClick={p.onRecheck} disabled={p.busy}>다시 확인</button>
+        <button onClick={p.onClose} disabled={p.busy}>닫기</button>
+      </div>
+      {p.state.loading || !plan ? (
+        <div className="faint">원격에서 최신 상태를 받아오는 중…</div>
+      ) : (
+        <>
+          {mode === 'base' ? (
+            <div>
+              {plan.baseRef}에 새 Commit <strong>{plan.behind}</strong>개가 있어요. 이 브랜치의 Commit {plan.rewrite.length}개를 그 위로 다시 쌓아요 (해시가 바뀌어요).
+            </div>
+          ) : (
+            <div>
+              Stack Anchor <span className="mono">{plan.upstream?.slice(0, 7)}</span> 이후의 구현 Commit <strong>{plan.rewrite.length}</strong>개만{' '}
+              <span className="mono">{plan.baseRef}</span> 위로 옮겨요 (해시가 바뀌어요). 옮길 Commit:
+            </div>
+          )}
+          {plan.rewrite.length > 0 && (
+            <ul className="plain mono">
+              {plan.rewrite.map((c) => (
+                <li key={c.hash}>{c.hash.slice(0, 7)} {c.subject}</li>
+              ))}
+            </ul>
+          )}
+          {plan.warnings.map((w) => (
+            <div key={w} className="warn-text">! {w}</div>
+          ))}
+          {plan.blockers.length > 0 && (
+            <div className="err-text" data-testid="rebase-blockers">
+              {plan.blockers.map((b) => (
+                <div key={b}>✕ {b}</div>
+              ))}
+            </div>
+          )}
+          <div className="row">
+            <span className="faint">충돌이 나면 멈추고, 외부 에디터에서 해결한 뒤 [계속]하거나 [Rebase 취소]할 수 있어요. 자동 Push는 하지 않아요.</span>
+            <span className="spacer" />
+            <button className="primary" onClick={p.onStart} disabled={p.busy || plan.blockers.length > 0} data-testid="rebase-start">
+              승인하고 Rebase
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** 이 CT 앞에 확인이 끝나지 않은 after 안내가 있으면 그 안내 (Merge된 WP 제외) */
+const guideBlocking = (pkg: PackageView, ct: string) => {
+  if (pkg.merged) return undefined;
+  const idx = pkg.tasks.findIndex((t) => t.id === ct);
+  return (pkg.guide ?? []).find((st) => !!st.after && st.due && !st.complete && pkg.tasks.findIndex((t) => t.id === st.after) < idx);
+};
+
+/** "에디터에서 할 일" 수행 시점 문구 */
+const guideWhen = (st: GuideStepView) => (st.after ? `${st.after} 커밋 완료 후` : 'PR 생성 전');
+
+/**
+ * "Unreal Editor에서 할 일" 카드. 사람이 계획 문서(editor-guide.yaml)에 쓴 안내를 보여 주고, 항목별로 확인 체크를 받는다.
+ * 체크는 확인 기록일 뿐 빌드·검증·Commit·Push를 실행하거나 통과 처리하지 않는다.
+ */
+function GuideCards(p: {
+  wp: string;
+  steps: GuideStepView[];
+  merged: boolean;
+  open: Record<string, boolean>;
+  onToggle: (key: string, open: boolean) => void;
+  onCheck: (step: string, index: number, checked: boolean) => void;
+  onCopy: (text: string) => void;
+  busy: boolean;
+}) {
+  if (!p.steps.length) return null;
+  return (
+    <>
+      {p.steps.map((st) => {
+        const key = `${p.wp}/${st.id}`;
+        const left = st.items.filter((i) => !i.checked).length;
+        const isOpen = p.open[key] ?? (st.due && !st.complete);
+        const status = !st.due
+          ? { cls: 'pending', text: `○ ${guideWhen(st)}에 확인` }
+          : st.complete
+            ? { cls: 'done', text: '✓ 확인 완료' }
+            : { cls: 'warn', text: `! 미확인 ${left}/${st.items.length}` };
+        return (
+          <div className="section guide-card" key={key} data-testid={`guide-${p.wp}-${st.id}`} data-open={isOpen ? 'true' : 'false'}>
+            <div
+              className="head guide-head"
+              role="button"
+              tabIndex={0}
+              aria-expanded={isOpen}
+              onClick={() => p.onToggle(key, !isOpen)}
+              onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), p.onToggle(key, !isOpen))}
+              data-testid={`guide-toggle-${st.id}`}
+            >
+              <span className="icon">{isOpen ? '▾' : '▸'}</span>
+              <span className="sec-title">🛠 에디터에서 할 일 · {st.title}</span>
+              <span className="faint">{st.id} · {guideWhen(st)}</span>
+              <span className="spacer" />
+              <span className={`badge ${status.cls}`} data-testid={`guide-status-${st.id}`}>{status.text}</span>
+            </div>
+            {!isOpen && st.blocks && !p.merged && (
+              <div className="body guide-block warn-text" data-testid={`guide-block-${st.id}`}>
+                확인 전까지 {st.blocks}을(를) 막아요.{st.stale ? ` ${st.stale}` : ''}
+              </div>
+            )}
+            {isOpen && (
+              <div className="body">
+                {st.stale && <div className="warn-text" data-testid={`guide-stale-${st.id}`}>! {st.stale}</div>}
+                {st.blocks && !p.merged && <div className="warn-text">확인 전까지 {st.blocks}을(를) 막아요.</div>}
+                {!st.due && <div className="faint">{guideWhen(st)}에 확인할 수 있어요.</div>}
+                <ol className="guide-items">
+                  {st.items.map((it, i) => (
+                    <li key={i} data-testid={`guide-item-${st.id}-${i}`}>
+                      {it.target && (
+                        <div className="row guide-target">
+                          <span className="muted">대상</span>
+                          <span className="mono">{it.target}</span>
+                          <button className="small" onClick={() => p.onCopy(it.target!)} data-testid={`guide-copy-${st.id}-${i}`} title="대상 경로 복사">
+                            복사
+                          </button>
+                        </div>
+                      )}
+                      <div>
+                        <span className="muted">할 일</span> {it.action}
+                      </div>
+                      <div>
+                        <span className="muted">기대 결과</span> {it.expected}
+                      </div>
+                      {it.restartEditor && <div className="warn-text">⟳ 에디터 종료 → 일반 빌드 → 에디터 재실행이 필요해요.</div>}
+                      <label className="check">
+                        <input
+                          type="checkbox"
+                          checked={it.checked}
+                          disabled={p.busy || !st.due || p.merged}
+                          onChange={(e) => p.onCheck(st.id, i, e.target.checked)}
+                          data-testid={`guide-check-${st.id}-${i}`}
+                        />
+                        에디터에서 직접 확인했어요
+                      </label>
+                    </li>
+                  ))}
+                </ol>
+                <div className="faint">체크는 사람의 확인 기록이에요. 빌드·검증·Commit·Push를 대신하지 않고, 보호 경로 정책도 그대로예요.</div>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+/** PR 제목 아래 안내: 대상 저장소 규칙, 지금 제목의 검사 결과, 규칙이 없을 때의 단서. */
+function PrTitleGuide({ pr, title }: { pr: PrView | null; title: string }) {
+  if (!pr) return null;
+  const rule = pr.titleRule;
+  const check = checkPrTitle(title, rule);
+  const ruleText = !rule
+    ? '규칙 미설정 (형식 검사 없음)'
+    : rule.style === 'plain'
+      ? '자유 형식 (project.yaml pr_title: plain)'
+      : `Conventional Commits: type(scope): 요약 · type ${rule.types.join('/')}${rule.scopes ? ` · scope ${rule.scopes.join('/')}` : ''}${rule.requireScope ? ' · scope 필수' : ''}`;
+  return (
+    <div className="pr-title-guide" data-testid="pr-title-guide">
+      <div id="pr-title-rule" className="faint" data-testid="pr-title-rule">
+        제목 규칙(대상 저장소): {ruleText}
+      </div>
+      {title.trim() && !check.ok && (
+        <div className="err-text" role="alert" data-testid="pr-title-error">
+          ✕ {check.reason}
+        </div>
+      )}
+      {title.trim() && check.ok && rule && rule.style === 'conventional' && (
+        <div className="ok-text" data-testid="pr-title-ok">
+          ✓ 규칙에 맞아요
+        </div>
+      )}
+      {pr.titleNote && (
+        <div className="warn-text" data-testid="pr-title-note">
+          ! {pr.titleNote}
+        </div>
+      )}
+      {pr.titleHints.map((h) => (
+        <div key={h} className="faint" data-testid="pr-title-hint">
+          · {h}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** [Start Stacked] 확인: 선행 브랜치 선택 → Stack Anchor·선행 PR Commit 확인 → 승인 */
+function StackStartPanel(p: {
+  state: { wp: string; plan?: StackStartPlan; loading: boolean };
+  busy: boolean;
+  onPick: (parent: string) => void;
+  onStart: () => void;
+  onClose: () => void;
+}) {
+  const plan = p.state.plan;
+  return (
+    <div className="doctor" data-testid="stack-panel">
+      <div className="row">
+        <strong>Start Stacked</strong>
+        <span className="faint">선행 PR 브랜치를 임시 기반으로 {p.state.wp}를 시작해요</span>
+        <span className="spacer" />
+        <button onClick={p.onClose} disabled={p.busy}>닫기</button>
+      </div>
+      {!plan ? (
+        <div className="faint">원격에서 브랜치 목록을 받아오는 중…</div>
+      ) : (
+        <>
+          <dl className="kv">
+            <dt>최종 대상</dt>
+            <dd className="mono">{plan.target}</dd>
+            <dt>임시 기반</dt>
+            <dd>
+              <select value={plan.parent ?? ''} onChange={(e) => e.target.value && p.onPick(e.target.value)} disabled={p.busy || p.state.loading} data-testid="stack-parent">
+                <option value="">선행 브랜치 선택…</option>
+                {plan.candidates.map((c) => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
+              {plan.parentRef && <span className="mono faint"> {plan.parentRef}</span>}
+            </dd>
+            <dt>구현 브랜치</dt>
+            <dd className="mono">{plan.branch}</dd>
+            {plan.anchor && (
+              <>
+                <dt>Stack Anchor</dt>
+                <dd className="mono" data-testid="stack-anchor">{plan.anchor.slice(0, 7)}</dd>
+              </>
+            )}
+          </dl>
+          {plan.parentCommits.length > 0 && (
+            <>
+              <div>선행 PR에만 있는 Commit {plan.parentCommits.length}개 (이 Commit들은 나중에 옮기지 않아요):</div>
+              <ul className="plain mono">
+                {plan.parentCommits.slice(0, 20).map((c) => (
+                  <li key={c.hash}>{c.hash.slice(0, 7)} {c.subject}</li>
+                ))}
+              </ul>
+            </>
+          )}
+          {plan.warnings.map((w) => (
+            <div key={w} className="warn-text">! {w}</div>
+          ))}
+          {plan.blockers.length > 0 && (
+            <div className="err-text" data-testid="stack-blockers">
+              {plan.blockers.map((b) => (
+                <div key={b}>✕ {b}</div>
+              ))}
+            </div>
+          )}
+          <div className="row">
+            <span className="spacer" />
+            <button className="primary" onClick={p.onStart} disabled={p.busy || p.state.loading || plan.blockers.length > 0 || !plan.anchor} data-testid="stack-start">
+              승인하고 Stacked 시작
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function GitOpPanel(p: { op: NonNullable<Snapshot['gitOp']>; stacked?: StackView; busy: boolean; onContinue: () => void; onAbort: () => void; onRefresh: () => void }) {
+  const { op } = p;
+  if (op.kind !== 'rebase') {
+    return (
+      <div className="banner error" data-testid="gitop-panel">
+        <span className="grow">
+          진행 중인 Git {op.kind} 작업이 있어 앱 작업을 막았어요{op.conflicts.length ? ` (충돌: ${op.conflicts.join(', ')})` : ''}. {op.guide}
+        </span>
+        <button onClick={p.onRefresh} disabled={p.busy}>새로고침</button>
+      </div>
+    );
+  }
+  return (
+    <div className="doctor gitop" data-testid="gitop-panel">
+      <div className="row">
+        <strong>{p.stacked ? `✕ Rebase Conflict · Stacked (임시 기반 ${p.stacked.parent})` : '✕ Rebase 진행 중'}</strong>
+        <span className="mono faint">
+          {op.branch} {op.step ? `· ${op.step.current}/${op.step.total}` : ''} {op.onto ? `· onto ${op.onto.slice(0, 7)}` : ''}
+        </span>
+        <span className="spacer" />
+        <button onClick={p.onRefresh} disabled={p.busy} data-testid="gitop-refresh">새로고침</button>
+        <button onClick={p.onAbort} disabled={p.busy} className="danger" data-testid="rebase-abort">Rebase 취소</button>
+        <button className="primary" onClick={p.onContinue} disabled={p.busy || op.conflicts.length > 0 || !!op.emptyStop} data-testid="rebase-continue">계속</button>
+      </div>
+      {op.conflicts.length ? (
+        <>
+          <div>충돌 파일 {op.conflicts.length}개 — 외부 에디터에서 해결하고 <span className="mono">git add</span>로 스테이징한 뒤 [새로고침] → [계속]을 누르세요.</div>
+          <ul className="plain mono" data-testid="conflict-files">
+            {op.conflicts.map((c) => (
+              <li key={c}>✕ {c}</li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        op.emptyStop ? (
+          <div className="warn-text" data-testid="empty-stop">! {op.guide}</div>
+        ) : (
+          <div className="ok-text">✓ 해결되지 않은 충돌 파일이 없어요. [계속]을 누르면 남은 Commit을 이어서 쌓아요.</div>
+        )
+      )}
+      <div className="faint">[Rebase 취소]는 git rebase --abort로 Rebase 전 상태({op.origHead?.slice(0, 7)})로 돌아가요. 충돌 중에는 CT 실행·Commit·Push를 막아요.</div>
+    </div>
+  );
+}
+
+function RewritePanel(p: { plan: PushPlan; busy: boolean; onPush: (confirmPersonal: boolean) => void; onClose: () => void }) {
+  const { plan } = p;
+  // 작성자·이력 검사는 최소 조건일 뿐이라, 개인 브랜치인지는 사용자가 직접 확인한다.
+  const [personal, setPersonal] = useState(false);
+  return (
+    <div className="doctor gitop" data-testid="rewrite-panel">
+      <div className="row">
+        <strong>! 이력 덮어쓰기 Push</strong>
+        <span className="mono faint">{plan.remote}/{plan.branch}: {plan.remoteHash?.slice(0, 7)} → {plan.localHash.slice(0, 7)}</span>
+        <span className="spacer" />
+        <button onClick={p.onClose} disabled={p.busy}>취소</button>
+        <button className="primary" onClick={() => p.onPush(personal)} disabled={p.busy || !personal} data-testid="rewrite-push">이력 덮어쓰기 Push</button>
+      </div>
+      <label className="check err-text">
+        <input type="checkbox" checked={personal} onChange={(e) => setPersonal(e.target.checked)} data-testid="rewrite-personal" />
+        이 브랜치는 다른 팀원이 사용하거나 이 브랜치를 기반으로 작업하지 않는 내 개인 작업 브랜치예요
+      </label>
+      <div className="faint">앱은 덮어써질 Commit이 내가 만든 것이고 내 이력에 있는지만 검사해요. 다른 사람이 이 브랜치를 받아 두었거나 그 위에 작업했는지는 알 수 없어요.</div>
+      <div>이미 Push한 브랜치의 이력이 Rebase로 바뀌었어요. 원격의 Commit {plan.replaced.length}개가 Rebase된 Commit으로 바뀌어요.</div>
+      <ul className="plain mono">
+        {plan.replaced.map((c) => (
+          <li key={c.hash}>{c.hash.slice(0, 7)} {c.subject} · {c.email}</li>
+        ))}
+      </ul>
+      <div className="warn-text">! 혼자 쓰는 작업 브랜치일 때만 진행하세요. 확인한 원격 해시({plan.remoteHash?.slice(0, 7)})를 명시한 --force-with-lease로 Push하므로, 그사이 원격이 바뀌었으면 아무것도 덮어쓰지 않고 실패해요.</div>
+    </div>
+  );
+}
+
+const THEME_LABEL: Record<ThemeChoice, string> = { system: '시스템', light: '라이트', dark: '다크' };
+
+function ThemeSwitch({ value, onChange }: { value: ThemeChoice; onChange: (t: ThemeChoice) => void }) {
+  return (
+    <div className="seg" role="radiogroup" aria-label="테마" data-testid="theme-switch">
+      {(['system', 'light', 'dark'] as ThemeChoice[]).map((t) => (
+        <button key={t} role="radio" aria-checked={value === t} className={value === t ? 'on' : ''} onClick={() => onChange(t)} data-testid={`theme-${t}`}>
+          {THEME_LABEL[t]}
+        </button>
+      ))}
     </div>
   );
 }
@@ -799,6 +2177,7 @@ function DoctorPanel(p: {
   onClose: () => void;
   onFix: (a: FixAction) => Promise<FixResult | undefined>;
   onLink: (url: string) => void;
+  onPath: (kind: PathKind, clear: boolean) => Promise<void>;
 }) {
   const [working, setWorking] = useState<string | null>(null);
   const [results, setResults] = useState<Record<string, FixResult>>({});
@@ -861,6 +2240,16 @@ function DoctorPanel(p: {
               {c.status !== 'ok' && c.link && (
                 <button className="small" onClick={() => p.onLink(c.link!.url)}>{c.link.label}</button>
               )}
+              {c.pathKind && (
+                <button className="small" disabled={!!working || p.busy} onClick={() => p.onPath(c.pathKind!, false)} data-testid={`path-${c.pathKind}`} title="자동으로 찾은 경로 대신 직접 지정해요 (이 PC에만 저장)">
+                  경로 지정
+                </button>
+              )}
+              {c.pathKind && c.pathCustom && (
+                <button className="small" disabled={!!working || p.busy} onClick={() => p.onPath(c.pathKind!, true)} data-testid={`path-clear-${c.pathKind}`}>
+                  자동으로
+                </button>
+              )}
             </span>
           </div>
         );
@@ -880,28 +2269,52 @@ function VerifyPanel(p: {
   onCancel: () => void;
   manualChecked: string[];
   onToggleManual: (name: string) => void;
+  collapsed: Set<SectionId>;
+  onToggle: (id: SectionId) => void;
 }) {
   const items = p.view?.items ?? [];
   const runItems = items.filter((i) => i.kind === 'run');
   const manualItems = items.filter((i) => i.kind === 'manual');
   const [open, setOpen] = useState<number | null>(null);
   const liveActive = p.verifying && p.live;
+  // 접혀 있어도 실패 여부를 알 수 있게 머리글에 요약한다.
+  const shown = runItems.map((_, i) => (liveActive ? p.live!.results[i] : p.view?.results?.[i]));
+  const stale = !liveActive && !!p.view?.results && !p.view.fresh;
+  const passed = shown.filter((r) => r?.outcome === 'passed').length;
+  const failed = shown.filter((r) => r && r.outcome !== 'passed' && r.outcome !== 'skipped').length;
+  const manualLeft = manualItems.filter((m) => !p.manualChecked.includes(m.name)).length;
   return (
-    <div className="section" data-testid="verify">
-      <div className="head">
-        {p.title}
-        {p.view?.at && !p.verifying && (
-          <span className="faint">{p.view.fresh ? '마지막 실행' : '이전 결과 (이후 변경됨)'} {new Date(p.view.at).toLocaleTimeString()}</span>
-        )}
-        <span className="spacer" />
-        {p.verifying ? (
+    <Section
+      id="verify"
+      title={p.title}
+      collapsed={p.collapsed}
+      onToggle={p.onToggle}
+      testId="verify"
+      summary={
+        <>
+          {p.verifying ? (
+            <span className="badge running">◐ 검증 실행 중</span>
+          ) : runItems.length > 0 && !shown.some(Boolean) ? (
+            <span className="badge pending">○ 실행 전</span>
+          ) : null}
+          {failed > 0 && <span className={`badge ${stale ? 'plain' : 'fail'}`} data-testid="verify-failed">✕ 실패 {failed}</span>}
+          {passed > 0 && <span className={`badge ${stale ? 'plain' : 'done'}`}>✓ 통과 {passed}/{runItems.length}</span>}
+          {stale && <span className="badge warn">! 낡음 (이후 변경됨)</span>}
+          {manualLeft > 0 && <span className="badge review">! 사람 확인 {manualLeft}</span>}
+          {p.view?.at && !p.verifying && <span className="faint">{new Date(p.view.at).toLocaleTimeString()}</span>}
+        </>
+      }
+      actions={
+        p.verifying ? (
           <button className="danger" onClick={p.onCancel} data-testid="verify-cancel">검증 중단</button>
         ) : (
           runItems.length > 0 && <button onClick={p.onRun} disabled={!p.canRun} data-testid="verify-run">검증 실행</button>
-        )}
-      </div>
+        )
+      }
+    >
       <div className="body">
-        {runItems.length === 0 && manualItems.length === 0 && <div className="faint">정의된 검증이 없어요.</div>}
+        {!p.view && <div className="faint">불러오는 중…</div>}
+        {p.view && runItems.length === 0 && manualItems.length === 0 && <div className="faint">정의된 검증이 없어요.</div>}
         {runItems.map((item, i) => {
           const liveResult = liveActive ? p.live!.results[i] : undefined;
           const stored = !liveActive ? p.view?.results?.[i] : undefined;
@@ -938,13 +2351,15 @@ function VerifyPanel(p: {
         )}
         {p.view?.logFile && !p.verifying && <div className="faint mono small-text">전체 로그: {p.view.logFile}</div>}
       </div>
-    </div>
+    </Section>
   );
 }
 
 function PrPanel(p: {
   pkg: PackageView;
   pr: PrView | null;
+  /** PR 전에 확인할 에디터 안내 카드 */
+  guide?: React.ReactNode;
   title: string;
   body: string;
   draft: boolean;
@@ -959,15 +2374,28 @@ function PrPanel(p: {
   onCancelVerify: () => void;
   manualChecked: string[];
   onToggleManual: (name: string) => void;
+  collapsed: Set<SectionId>;
+  onToggle: (id: SectionId) => void;
 }) {
   const { pkg, pr } = p;
   return (
     <>
       <div className="title-row">
-        <h1>{pkg.id} {pkg.title} · PR 준비</h1>
-        {pr?.existing && (
-          <span className={`pill ${pr.existing.state === 'OPEN' ? 'next' : 'done'}`}>PR #{pr.existing.number} {pr.existing.state === 'OPEN' ? (pr.existing.isDraft ? 'Draft' : '열림') : pr.existing.state === 'MERGED' ? 'Merged' : '닫힘'}</span>
+        <h1>
+          <span className="ct-id">PR 준비</span>
+          {pkg.title}
+        </h1>
+        {pr?.existing ? (
+          <span className={`badge ${pr.existing.state === 'OPEN' ? 'next' : pr.existing.state === 'MERGED' ? 'done' : 'plain'}`} data-testid="pr-state">
+            ⇪ PR #{pr.existing.number} {PR_STATE_LABEL(pr.existing)}
+          </span>
+        ) : (
+          pr && <span className="badge plain" data-testid="pr-state">PR 생성 전</span>
         )}
+      </div>
+      <div className="sub-row">
+        <span>{pkg.id}</span>
+        <span>커밋 완료 {pkg.doneCount} / 전체 {pkg.tasks.length}</span>
       </div>
 
       {(p.url || pr?.existing) && (
@@ -980,20 +2408,32 @@ function PrPanel(p: {
       )}
 
       <div className="section">
-        <div className="head">포함 작업 <span className="faint">{pkg.doneCount}/{pkg.tasks.length}</span></div>
+        <div className="head"><span className="sec-title">포함 작업</span> <span className="faint">커밋 완료 {pkg.doneCount} / 전체 {pkg.tasks.length}</span></div>
         <div className="body">
           {pkg.tasks.map((t) => (
-            <div key={t.id} className="row">
-              <span className={`icon s-${t.state}`}>{STATE_ICON[t.state]}</span>
-              <span>{t.id} {t.title}</span>
+            <div key={t.id} className="row" style={{ flexWrap: 'nowrap', padding: '0.15rem 0' }}>
+              <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}><span className="muted">{t.id}</span> {t.title}</span>
               <span className="spacer" />
-              <span className="mono faint">{t.hash?.slice(0, 7) ?? STATE_LABEL[t.state]}</span>
+              {t.hash && <span className="mono faint">{t.hash.slice(0, 7)}</span>}
+              <StateBadge t={t} />
             </div>
           ))}
         </div>
       </div>
 
+      {p.guide}
+
+      {pkg.merged ? (
+        <div className="section" data-testid="pr-merged-note">
+          <div className="body">
+            ✓ PR #{pkg.pr?.number}이 Merge돼 이 WP는 완료됐어요{pkg.pr?.mergedAt ? ` (${fmtTime(pkg.pr.mergedAt)})` : ''}. 검증·PR 생성은 하지 않아요. 후속 작업은 새 WP로 진행하세요.
+          </div>
+        </div>
+      ) : (
+        <>
       <VerifyPanel
+        collapsed={p.collapsed}
+        onToggle={p.onToggle}
         title="통합 검증"
         view={pr?.verify}
         live={p.live}
@@ -1017,7 +2457,8 @@ function PrPanel(p: {
       <div className="section">
         <div className="head">PR 내용 <span className="mono faint">{pr?.repo ? `${pr.repo} · ` : ''}{pkg.branch} → {pkg.base}</span></div>
         <div className="body pr-form">
-          <input type="text" value={p.title} onChange={(e) => p.onTitle(e.target.value)} placeholder="PR 제목" data-testid="pr-title" />
+          <input type="text" value={p.title} onChange={(e) => p.onTitle(e.target.value)} placeholder="PR 제목" data-testid="pr-title" aria-describedby="pr-title-rule" />
+          <PrTitleGuide pr={pr} title={p.title} />
           <textarea value={p.body} onChange={(e) => p.onBody(e.target.value)} rows={10} data-testid="pr-body" />
           <label className="check">
             <input type="checkbox" checked={p.draft} onChange={(e) => p.onDraft(e.target.checked)} />
@@ -1025,11 +2466,13 @@ function PrPanel(p: {
           </label>
         </div>
       </div>
+        </>
+      )}
     </>
   );
 }
 
-function LogLine({ e }: { e: RunEvent }) {
+export function LogLine({ e }: { e: RunEvent }) {
   switch (e.type) {
     case 'started':
       return <div className="line faint">{e.resume ? '— 같은 세션으로 수정 요청 —' : `— 새 세션 ${e.sessionId.slice(0, 8)} —`}</div>;
@@ -1055,7 +2498,7 @@ function LogLine({ e }: { e: RunEvent }) {
   }
 }
 
-function DiffView({ file }: { file?: ChangedFile }) {
+export function DiffView({ file }: { file?: ChangedFile }) {
   if (!file) return <div className="diff-empty">파일을 선택하세요.</div>;
   if (file.binary) return <div className="diff-empty">바이너리 파일이에요. 에디터에서 직접 확인하세요.</div>;
   if (!file.diff.trim()) return <div className="diff-empty">표시할 텍스트 변경이 없어요.</div>;
@@ -1075,6 +2518,7 @@ function DiffView({ file }: { file?: ChangedFile }) {
 
 function NextBar(p: {
   snap: Snapshot;
+  selWp?: string;
   pkg?: PackageView;
   task?: TaskView;
   isPr: boolean;
@@ -1097,7 +2541,17 @@ function NextBar(p: {
   let text = '';
   let button: React.ReactNode = null;
 
-  if (!pkg) text = 'Work Package를 선택하세요.';
+  if (snap.gitOp) {
+    text =
+      snap.gitOp.kind === 'rebase'
+        ? snap.gitOp.conflicts.length
+          ? `Rebase 충돌 ${snap.gitOp.conflicts.length}개를 해결하고 스테이징한 뒤 [계속]을 누르세요. 그동안 다른 작업은 막아요.`
+          : snap.gitOp.emptyStop
+            ? 'Rebase가 빈 Commit에서 멈췄어요. 터미널에서 직접 처리(git rebase --skip 등)하거나 [Rebase 취소]를 누르세요.'
+            : 'Rebase가 멈춰 있어요. [계속] 또는 [Rebase 취소]를 누르세요.'
+        : `진행 중인 Git ${snap.gitOp.kind} 작업이 있어 다른 작업을 막았어요.`;
+  } else if (!pkg) text = snap.completed.some((c) => c.id === p.selWp) ? 'PR Merge로 완료된 WP예요. 후속 작업은 새 WP로 진행하세요.' : 'Work Package를 선택하세요.';
+  else if (pkg.merged) text = `${pkg.id}는 PR #${pkg.pr?.number}이 Merge돼 완료된 WP예요. 실행하지 않아요. 후속 작업은 새 WP로 진행하세요.`;
   else if (!pkg.isCurrentBranch) {
     text = pkg.branchExists ? `${pkg.branch} 브랜치로 전환하면 작업할 수 있어요.` : `${pkg.id}를 시작하면 최신 ${pkg.base}에서 ${pkg.branch} 브랜치를 만들어요.`;
     button = (
@@ -1110,12 +2564,16 @@ function NextBar(p: {
   else if (p.isPr) {
     if (p.pr?.existing?.state === 'OPEN') text = `PR #${p.pr.existing.number}이 열려 있어요. Merge는 GitHub에서 직접 하세요.`;
     else if (!pkg.allDone) text = '모든 작업을 Commit해야 PR을 만들 수 있어요.';
-    else if (rv?.ahead) {
-      text = `Push하지 않은 Commit이 ${rv.ahead}개 있어요.`;
+    else if (rv?.ahead || rv?.rewriteNeeded) {
+      text = rv.rewriteNeeded ? 'Rebase로 이력이 바뀌었어요. 이력 덮어쓰기 Push가 필요해요.' : `Push하지 않은 Commit이 ${rv.ahead}개 있어요.`;
       button = <button className="primary" onClick={() => p.onPush(pkg.id)} disabled={!p.idle} data-testid="push-next">Push</button>;
     } else if (p.pr && !p.pr.verify.passed) text = '통합 검증을 실행하세요.';
-    else if (p.pr && p.pr.blockers.length) text = 'PR을 만들 수 없는 이유를 해결하세요.';
+    else if (!pkg.merged && (pkg.guide ?? []).some((st) => st.due && !st.complete)) {
+      const st = (pkg.guide ?? []).find((x) => x.due && !x.complete)!;
+      text = `에디터에서 할 일 ${st.id} "${st.title}"을 확인해야 PR을 만들 수 있어요.`;
+    } else if (p.pr && p.pr.blockers.length) text = 'PR을 만들 수 없는 이유를 해결하세요.';
     else if (!p.manualOk) text = '사람이 확인할 항목을 체크하세요.';
+    else if (!p.prTitleOk) text = 'PR 제목이 이 저장소 규칙에 맞지 않아요. 제목 아래 안내를 보고 고치세요.';
     else text = 'PR을 만들 준비가 됐어요. 자동 Merge는 하지 않아요.';
     if (!button && p.pr?.existing?.state !== 'OPEN') {
       button = (
@@ -1125,12 +2583,25 @@ function NextBar(p: {
       );
     }
   } else if (!task) text = 'Commit Task를 선택하세요.';
-  else if (task.state === 'done') text = '이 작업은 Commit됐어요. 다음 작업을 선택하세요.';
-  else if (task.state === 'pending') text = '앞선 작업을 먼저 완료하세요.';
+  else if (guideBlocking(pkg, task.id)) {
+    const st = guideBlocking(pkg, task.id)!;
+    text = `에디터에서 할 일 ${st.id} "${st.title}"(${st.after} 커밋 후)을 확인해야 ${task.id}를 진행할 수 있어요. 아래 카드에서 항목을 확인하세요.`;
+  } else if (task.state === 'done') {
+    const own = (pkg.guide ?? []).find((st) => st.after === task.id && st.due && !st.complete);
+    text = own ? `이 작업은 Commit됐어요. 이제 에디터에서 할 일 ${own.id} "${own.title}"을 확인하세요.` : '이 작업은 Commit됐어요. 다음 작업을 선택하세요.';
+  }
+  else if (task.state === 'unverified') text = `${LOST_TEXT}. 이미 구현된 작업이 다시 실행되지 않도록 이 작업과 다음 작업 실행을 막았어요.`;
+  else if (task.state === 'pending') {
+    const lost = pkg.tasks.find((t) => t.state === 'unverified');
+    text = lost ? `앞선 작업 ${lost.id}가 확인 필요 상태라 실행할 수 없어요 (Rebase 후 완료 기록을 찾지 못함).` : '앞선 작업을 먼저 완료하세요.';
+  }
   else if (task.state === 'next') {
     if (snap.planOnlyDirty) text = '계획 파일 변경을 먼저 Commit하세요.';
     else if (!snap.clean) text = '커밋하지 않은 변경이 있어 실행할 수 없어요.';
-    else if (rv?.behind) text = `원격에 로컬에 없는 Commit이 ${rv.behind}개 있어요. 먼저 받아오세요.`;
+    else if (rv?.rewriteNeeded) {
+      text = 'Rebase로 이력이 바뀌었어요. 이력 덮어쓰기 Push를 확인한 뒤 실행해요.';
+      button = <button className="primary" onClick={() => p.onPush(pkg.id)} disabled={!p.idle} data-testid="push-next">Push</button>;
+    } else if (rv?.behind) text = `원격에 로컬에 없는 Commit이 ${rv.behind}개 있어요. 먼저 받아오세요.`;
     else if (snap.mode === 'team' && rv?.hasRemote && rv.ahead > 0) {
       text = `team 모드: Push하지 않은 Commit ${rv.ahead}개를 Push한 뒤 실행해요.`;
       button = <button className="primary" onClick={() => p.onPush(pkg.id)} disabled={!p.idle} data-testid="push-next">Push</button>;

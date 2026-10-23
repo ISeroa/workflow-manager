@@ -34,6 +34,14 @@ export async function runSmoke(win: BrowserWindow, service: WorkflowService) {
       try {
         const img = await win.webContents.capturePage();
         fs.writeFileSync(file, img.toPNG());
+        // 상세 영역이 길면 아래쪽(Diff·검증·입력창)도 함께 남긴다.
+        const scrolled = await js<boolean>(`(() => { const d = document.querySelector('.detail'); if (!d || d.scrollHeight <= d.clientHeight + 20) return false; d.scrollTop = d.scrollHeight; return true; })()`);
+        if (scrolled) {
+          win.webContents.invalidate();
+          await sleep(600);
+          fs.writeFileSync(file.replace(/\.png$/, '-bottom.png'), (await win.webContents.capturePage()).toPNG());
+          await js(`document.querySelector('.detail').scrollTop = 0`);
+        }
         return;
       } catch (e) {
         if (i === 3) console.log(`[smoke] 캡처 실패 ${name}: ${(e as Error).message}`);
@@ -163,6 +171,13 @@ export async function runSmoke(win: BrowserWindow, service: WorkflowService) {
     await js(`${q('manual-README 미리보기에서 예시가 보기 좋게 표시된다')}.click()`);
     await waitFor('PR 생성 버튼 활성', enabled('pr-create'), 30_000);
     await shot('pr-ready');
+    // 테스트 저장소는 PR 제목 규칙(pr_title)이 없다: 형식을 정하지 않고 안내만 한다
+    record(
+      'PR 제목 규칙 미설정이면 형식을 정하지 않고 안내',
+      (await js<string>(`${q('pr-title-rule')}?.textContent ?? ''`)).includes('규칙 미설정') &&
+        (await js<string>(`${q('pr-title-note')}?.textContent ?? ''`)).includes('정해져 있지 않아') &&
+        (await js<string>(`${q('pr-title')}?.value ?? ''`)) === '수학 유틸 정리',
+    );
     await click('pr-create');
     await waitFor('PR 링크', q('pr-link'), 30_000);
     await shot('pr-created');

@@ -1,10 +1,12 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { RunEventMessage, VerifyEventMessage, WfApi } from '../shared/types.js';
+import type { Activity, LocalSettings, RunEventMessage, VerifyEventMessage, WfApi } from '../shared/types.js';
 
 const api: WfApi = {
   openRepo: (p) => ipcRenderer.invoke('wf:openRepo', p),
   snapshot: () => ipcRenderer.invoke('wf:snapshot'),
   startPackage: (wp) => ipcRenderer.invoke('wf:startPackage', wp),
+  branches: () => ipcRenderer.invoke('wf:branches'),
+  switchBranch: (name) => ipcRenderer.invoke('wf:switchBranch', name),
   commitPlan: (wp) => ipcRenderer.invoke('wf:commitPlan', wp),
   start: (wp, ct) => ipcRenderer.invoke('wf:start', wp, ct),
   revise: (wp, ct, req) => ipcRenderer.invoke('wf:revise', wp, ct, req),
@@ -16,9 +18,27 @@ const api: WfApi = {
   fetch: () => ipcRenderer.invoke('wf:fetch'),
   push: (wp) => ipcRenderer.invoke('wf:push', wp),
   prView: (wp) => ipcRenderer.invoke('wf:prView', wp),
+  pushPlan: (wp) => ipcRenderer.invoke('wf:pushPlan', wp),
+  pushRewrite: (wp, expected, confirmPersonal) => ipcRenderer.invoke('wf:pushRewrite', wp, expected, confirmPersonal),
+  rebasePlan: (wp, mode) => ipcRenderer.invoke('wf:rebasePlan', wp, mode),
+  rebaseStart: (wp, expected, mode) => ipcRenderer.invoke('wf:rebaseStart', wp, expected, mode),
+  stackStartPlan: (wp, parent) => ipcRenderer.invoke('wf:stackStartPlan', wp, parent),
+  startStacked: (wp, parent, anchor) => ipcRenderer.invoke('wf:startStacked', wp, parent, anchor),
+  rebaseContinue: () => ipcRenderer.invoke('wf:rebaseContinue'),
+  rebaseAbort: () => ipcRenderer.invoke('wf:rebaseAbort'),
   createPr: (wp, req) => ipcRenderer.invoke('wf:createPr', wp, req),
   openExternal: (url) => ipcRenderer.invoke('wf:openExternal', url),
   doctor: () => ipcRenderer.invoke('wf:doctor'),
+  settings: () => ipcRenderer.invoke('wf:settings'),
+  setTheme: (theme) => ipcRenderer.invoke('wf:setTheme', theme),
+  setFonts: (fonts) => ipcRenderer.invoke('wf:setFonts', fonts),
+  saveSelection: (sel) => ipcRenderer.invoke('wf:saveSelection', sel),
+  saveView: (view) => ipcRenderer.invoke('wf:saveView', view),
+  checkPrs: () => ipcRenderer.invoke('wf:checkPrs'),
+  checkGuide: (wp, step, index, checked) => ipcRenderer.invoke('wf:checkGuide', wp, step, index, checked),
+  copyText: (text) => ipcRenderer.invoke('wf:copyText', text),
+  pickPath: (kind) => ipcRenderer.invoke('wf:pickPath', kind),
+  clearPath: (kind) => ipcRenderer.invoke('wf:clearPath', kind),
   fix: (action) => ipcRenderer.invoke('wf:fix', action),
   onRunEvent: (cb) => {
     const h = (_e: unknown, msg: RunEventMessage) => cb(msg);
@@ -29,6 +49,18 @@ const api: WfApi = {
     const h = (_e: unknown, msg: VerifyEventMessage) => cb(msg);
     ipcRenderer.on('wf:verify-event', h);
     return () => ipcRenderer.removeListener('wf:verify-event', h);
+  },
+  runLog: (wp, ct) => ipcRenderer.invoke('wf:runLog', wp, ct),
+  openViewer: (kind, wp, ct) => ipcRenderer.invoke('wf:openViewer', kind, wp, ct),
+  onSettings: (cb) => {
+    const h = (_e: unknown, st: LocalSettings) => cb(st);
+    ipcRenderer.on('wf:settings-changed', h);
+    return () => ipcRenderer.removeListener('wf:settings-changed', h);
+  },
+  onActivity: (cb) => {
+    const h = (_e: unknown, list: Activity[]) => cb(list);
+    ipcRenderer.on('wf:activity', h);
+    return () => ipcRenderer.removeListener('wf:activity', h);
   },
 };
 
