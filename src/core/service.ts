@@ -5,10 +5,20 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   PACKAGE_SCOPE,
+  type Activity,
+  type ActivityKind,
+  type BranchSwitchView,
   type ChangedFile,
   type ChangesView,
+  type CompletedWp,
+  type GuideStepView,
   type CommitRequest,
+  type GitOpState,
   type PackageView,
+  type PushPlan,
+  type RebaseMode,
+  type RebasePlan,
+  type RebaseResult,
   type PrRequest,
   type PrView,
   type RemoteView,
@@ -16,18 +26,24 @@ import {
   type RunEvent,
   type RunEventMessage,
   type Snapshot,
+  type StackStartPlan,
+  type StackView,
   type TaskView,
   type VerifyEvent,
   type VerifyEventMessage,
   type VerifyView,
 } from '../shared/types.js';
 import { ClaudeRun, resolveClaudeExe } from './claude.js';
-import { findPr, gh, githubRepoFromUrl, resolveGh } from './gh.js';
+import { findPr, gh, githubRepoFromUrl, listPrsForHead, resolveGh, viewPr, type PrDetail } from './gh.js';
+import { pickLinked, toPrView, withDetail } from './prlink.js';
 import { currentBranch, git, gitOk, headHash, refExists, status, type StatusEntry } from './git.js';
 import { ALWAYS_PROTECTED, hasBinaryExtension, looksBinary, makeClassifier, normalizePath } from './guard.js';
 import { buildRevisePrompt, buildTaskPrompt, SYSTEM_RULES } from './prompt.js';
-import { deriveDone, resolveBaseRef, TRAILER_PACKAGE, TRAILER_TASK } from './status.js';
-import { LocalStore } from './store.js';
+import { baseTrailerDone, deriveDone, resolveBaseRef, trailerCommits, TRAILER_PACKAGE, TRAILER_TASK, type DoneInfo } from './status.js';
+import { checkPrTitle, suggestPrTitle } from '../shared/prtitle.js';
+import { anchorMergedInto, backupBranchName, resolveParentRef } from './stack.js';
+import { LocalStore, type ParentPrRecord, type PrLinkRecord, type StackRecord } from './store.js';
+import { commitsIn, gitOpState, isAncestor, patchEquivalent, pushWithLease, revParse, runRebase } from './rebase.js';
 import { detectUnreal } from './unreal.js';
 import { treeFingerprint, VerifyRun } from './verify.js';
 import { loadWorkflow, type PackageDef, type TaskDef, type VerifyItem, type Workflow } from './workflow.js';
@@ -38,6 +54,43 @@ export class UserError extends Error {}
 const MAX_DIFF_CHARS = 200_000;
 const PROJECT_FILE = '.workflow/project.yaml';
 const FAILURE_LOG_LINES = 80;
+
+/** 선행 PR이 실제 MERGED이고 기록된 선행 브랜치·최종 대상과 맞게 확인된 상태인지 (마지막 확인 값 기준) */
+const parentPrConfirmed = (rec: StackRecord) =>
+  !!rec.parentPr?.number && rec.parentPr.state === 'MERGED' && rec.parentPr.head === rec.parent && rec.parentPr.base === rec.target;
+
+/**
+ * PR 제목 규칙이 정해지지 않았을 때 보여 줄 참고 단서. 규칙을 해석하거나 자동으로 적용하지 않는다.
+ * - commitlint·commitizen 설정 파일이 있는지
+ * - base의 최근 Commit 제목 중 Conventional 형식 비율 (앱이 만든 CT·wf Commit은 제외)
+ */
+async function prTitleHints(root: string, baseRef: string): Promise<string[]> {
+  const hints: string[] = [];
+  const files = ['commitlint.config.js', 'commitlint.config.cjs', 'commitlint.config.mjs', 'commitlint.config.ts', '.commitlintrc', '.commitlintrc.json', '.commitlintrc.yml', '.commitlintrc.yaml', '.commitlintrc.js', '.czrc', '.cz.toml'];
+  const found = files.filter((f) => fs.existsSync(path.join(root, f)));
+  try {
+    const pj = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')) as { commitlint?: unknown; config?: { commitizen?: unknown } };
+    if (pj.commitlint) found.push('package.json의 commitlint');
+    if (pj.config?.commitizen) found.push('package.json의 config.commitizen');
+  } catch {
+    /* package.json이 없거나 읽을 수 없음 */
+  }
+  if (found.length) hints.push(`커밋 규칙 설정이 있어요: ${found.join(', ')}. 내용을 확인해 project.yaml pr_title을 정하세요.`);
+  const r = await git(root, ['log', '-30', '--format=%s', baseRef]);
+  const subjects = r.code === 0 ? r.stdout.split(/\r?\n/).filter((x) => x && !/^CT-\d{3}: /.test(x) && !/^wf: /.test(x)) : [];
+  if (subjects.length) {
+    const conv = subjects.filter((x) => /^[a-z]+(\([^()\s]+\))?!?: \S/.test(x)).length;
+    hints.push(`${baseRef}의 최근 Commit ${subjects.length}개 중 ${conv}개가 Conventional Commits 형식이에요 (참고용).`);
+  }
+  return hints;
+}
+
+/** 확인되지 않은 에디터 안내로 막을 때의 문구 */
+const guideBlockText = (st: GuideStepView, what: string) =>
+  `에디터에서 할 일 ${st.id} "${st.title}"(${st.after ? `${st.after} 커밋 후` : 'PR 생성 전'})을 확인해야 ${what}. 앱의 [에디터에서 할 일 보기]에서 항목을 확인하세요.${st.stale ? ` (${st.stale})` : ''}`;
+
+/** refs/remotes/origin/x → origin/x, refs/heads/x → x */
+const shortRef = (ref: string) => ref.replace(/^refs\/(remotes|heads)\//, '');
 
 /**
  * 화면과 테스트가 공통으로 쓰는 워크플로 동작.
@@ -65,10 +118,89 @@ export class WorkflowService extends EventEmitter {
     this.claudeError = undefined;
   }
 
+  // ───────────────────────── 실행 상태 ─────────────────────────
+  // 앱이 지금 실제로 실행 중인 작업. 메모리에만 두고 저장하지 않는다 (재실행 후 남은 "실행 중"을 믿지 않기 위해).
+
+  private acts = new Map<number, Activity>();
+  private actSeq = 0;
+  private actTimer?: NodeJS.Timeout;
+  private actEmittedAt = 0;
+  /** 진행 중인 Git 변경 작업 (Commit·Push·Rebase 등). 동시에 하나만 허용한다. */
+  private gitBusy?: string;
+
+  // 이번 실행에서 받은 CT별 Claude 실행 로그. 여러 창이 같은 내용을 보도록 메인 프로세스에 둔다.
+  private runLogs = new Map<string, RunEventMessage[]>();
+  private runSeq = 0;
+  private static readonly RUN_LOG_MAX = 5000;
+
+  runLog(wp: string, ct: string): RunEventMessage[] {
+    return [...(this.runLogs.get(`${wp}/${ct}`) ?? [])];
+  }
+
+  get activities(): Activity[] {
+    return [...this.acts.values()].map((a) => ({ ...a }));
+  }
+
+  private emitActivity() {
+    if (this.actTimer) clearTimeout(this.actTimer);
+    this.actTimer = undefined;
+    this.actEmittedAt = Date.now();
+    this.emit('activity', this.activities);
+  }
+
+  private beginActivity(a: Omit<Activity, 'id' | 'startedAt'>): number {
+    const id = ++this.actSeq;
+    this.acts.set(id, { ...a, id, startedAt: Date.now() });
+    this.emitActivity();
+    return id;
+  }
+
+  private endActivity(id: number) {
+    if (this.acts.delete(id)) this.emitActivity();
+  }
+
+  /** 출력이 올 때마다 기록하되, 화면 알림은 1초에 한 번으로 줄인다. */
+  private touchActivity(id: number) {
+    const a = this.acts.get(id);
+    if (!a) return;
+    a.lastOutputAt = Date.now();
+    const wait = 1000 - (Date.now() - this.actEmittedAt);
+    if (wait <= 0) this.emitActivity();
+    else this.actTimer ??= setTimeout(() => this.emitActivity(), wait);
+  }
+
+  /** Git 변경 작업을 실행 상태에 올리고, 다른 Git 변경 작업과 겹치지 않게 한다. */
+  private async gitTask<T>(kind: ActivityKind, label: string, info: { wp?: string; target?: string; detail?: string }, fn: () => Promise<T>): Promise<T> {
+    if (this.gitBusy) throw new UserError(`다른 Git 작업(${this.gitBusy})이 진행 중이에요. 끝난 뒤 다시 시도하세요.`);
+    this.gitBusy = label;
+    const id = this.beginActivity({ kind, label, ...info, cancellable: false });
+    try {
+      return await fn();
+    } finally {
+      this.gitBusy = undefined;
+      this.endActivity(id);
+    }
+  }
+
   private busy(): string | null {
     if (this.active) return 'Claude가 실행 중이에요.';
     if (this.verifying) return '검증이 실행 중이에요.';
+    if (this.gitBusy) return `${this.gitBusy}이에요.`;
     return null;
+  }
+
+  /** 진행 중인 Git 작업(충돌 중 Rebase 등)이 있으면 일반 작업을 막는다. */
+  private async requireNoGitOp(root: string) {
+    const op = await gitOpState(root);
+    if (!op.kind) return;
+    if (op.kind === 'rebase') {
+      throw new UserError(
+        op.emptyStop
+          ? `Rebase가 빈 Commit에서 멈춰 있어요. ${op.guide}`
+          : 'Rebase가 진행 중이에요. 충돌을 해결하고 [계속]하거나 [Rebase 취소]한 뒤 다시 시도하세요.',
+      );
+    }
+    throw new UserError(op.guide ?? `진행 중인 Git ${op.kind} 작업이 있어요. 터미널에서 마무리(또는 --abort)한 뒤 다시 시도하세요.`);
   }
 
   private requireIdle() {
@@ -78,10 +210,14 @@ export class WorkflowService extends EventEmitter {
 
   async openRepo(dir: string): Promise<Snapshot> {
     this.requireIdle();
+    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new UserError(`폴더가 없어요: ${dir}`);
     const r = await git(dir, ['rev-parse', '--show-toplevel']);
     if (/ENOENT/.test(r.stderr)) throw new UserError('Git이 설치되어 있지 않아요. 환경 점검에서 Git을 설치하세요.');
     if (r.code !== 0) throw new UserError(`Git 저장소가 아니에요: ${dir}`);
-    this.root = path.resolve(r.stdout.trim());
+    const next = path.resolve(r.stdout.trim());
+    // 다른 저장소의 로그가 섞이지 않게 저장소가 바뀌면 로그 버퍼를 비운다.
+    if (next !== this.root) this.runLogs.clear();
+    this.root = next;
     this.store.lastRepo = this.root;
     return this.snapshot();
   }
@@ -127,7 +263,10 @@ export class WorkflowService extends EventEmitter {
     const remoteBranch = hasRemote && (await refExists(root, remoteRef));
     let ahead = 0;
     let behind = 0;
+    let rewriteNeeded = false;
     if (await refExists(root, `refs/heads/${branch}`)) {
+      // 원격 브랜치가 로컬 이력에 없으면(예: Rebase 후) 일반 Push가 아니라 이력 덮어쓰기 Push가 필요하다.
+      if (remoteBranch) rewriteNeeded = !(await isAncestor(root, remoteRef, `refs/heads/${branch}`)) && !(await isAncestor(root, `refs/heads/${branch}`, remoteRef));
       if (hasRemote) {
         const a = await git(root, ['rev-list', '--count', `refs/heads/${branch}`, '--not', `--remotes=${remote}`]);
         ahead = Number(a.stdout.trim()) || 0;
@@ -137,12 +276,14 @@ export class WorkflowService extends EventEmitter {
         behind = Number(b.stdout.trim()) || 0;
       }
     }
-    return { hasRemote, remote, remoteBranch, ahead, behind };
+    return { hasRemote, remote, remoteBranch, ahead, behind, rewriteNeeded };
   }
 
   async snapshot(): Promise<Snapshot> {
     const root = this.requireRoot();
     const wf = this.reload();
+    const gitOp = await gitOpState(root);
+    await this.reconcileRebase(root, gitOp);
     if (!this.claudeExe && !this.claudeError) {
       try {
         this.claudeExe = resolveClaudeExe();
@@ -152,15 +293,23 @@ export class WorkflowService extends EventEmitter {
     }
     const [branch, head, entries] = await Promise.all([currentBranch(root), headHash(root), status(root)]);
 
+    const hasRemote = (await git(root, ['remote', 'get-url', wf.project.remote])).code === 0;
     const packages: PackageView[] = [];
+    const prRecs = this.store.prLinks(root);
     for (const pkg of wf.packages) {
       const done = await deriveDone(root, pkg, wf.project);
+      const lost = await this.lostAfterRebase(root, pkg, done);
+      const prRec = prRecs[pkg.id];
+      // PR Merge 확인은 WP 완료의 근거다. CT trailer를 찾지 못해도(Squash 후 브랜치 삭제 등) 다시 실행 대상으로 돌리지 않는다.
+      const merged = prRec?.state === 'merged';
       let nextAssigned = false;
       const tasks: TaskView[] = pkg.tasks.map((t) => {
         const d = done.get(t.id);
         const rec = this.store.getSession(root, pkg.id, t.id);
         let state: TaskView['state'];
         if (d) state = 'done';
+        else if (merged) state = 'merged';
+        else if (lost.has(t.id)) state = 'unverified';
         else if (this.active?.wp === pkg.id && this.active.ct === t.id) state = 'running';
         else if (rec) state = 'review';
         else if (!nextAssigned) state = 'next';
@@ -178,11 +327,21 @@ export class WorkflowService extends EventEmitter {
           state,
           hash: d?.hash,
           subject: d?.subject,
+          inBase: d?.inBase || undefined,
+          lost: lost.get(t.id),
           session: rec
             ? { sessionId: rec.sessionId, runs: rec.runs, lastOutcome: rec.lastOutcome, extraAllow: rec.extraAllow ?? [] }
             : undefined,
         };
       });
+      // 커밋 완료와 Push 완료를 구분해 보여 줄 수 있게, 완료 Commit이 원격 작업 브랜치에 있는지 확인한다.
+      // 원격이 없으면(solo) Push 정보는 비워 둔다.
+      if (done.size && hasRemote) {
+        const remoteRef = `refs/remotes/${wf.project.remote}/${pkg.branch}`;
+        const remoteBranch = await refExists(root, remoteRef);
+        // base에 포함된 CT는 작업 브랜치 Push와 무관하므로 Push 정보를 붙이지 않는다.
+        for (const t of tasks) if (t.hash && !t.inBase) t.pushed =remoteBranch && (await isAncestor(root, t.hash, remoteRef));
+      }
       const doneCount = tasks.filter((t) => t.state === 'done').length;
       packages.push({
         id: pkg.id,
@@ -197,8 +356,20 @@ export class WorkflowService extends EventEmitter {
         allDone: tasks.length > 0 && doneCount === tasks.length,
         isCurrentBranch: pkg.branch === branch,
         branchExists: await refExists(root, `refs/heads/${pkg.branch}`),
+        stack: await this.stackView(root, pkg, gitOp),
+        pr: prRec ? toPrView(prRec) : undefined,
+        merged,
+        guide: await this.guideView(root, pkg, done, merged),
       });
     }
+    // 완료 WP: 현재 브랜치에 계획이 없어도 마지막 확인 요약으로 보여 준다.
+    const completed: CompletedWp[] = Object.values(prRecs)
+      .filter((r) => r.state === 'merged')
+      .map((r) => {
+        const p = wf.packages.find((x) => x.id === r.wp);
+        return { id: r.wp, title: p?.title ?? r.title, branch: p?.branch ?? r.branch, base: p?.base ?? r.base, pr: toPrView(r), inPlan: !!p };
+      })
+      .sort((a, b) => (b.pr.mergedAt ?? '').localeCompare(a.pr.mergedAt ?? ''));
 
     const current = wf.packages.find((p) => p.branch === branch);
     const planDirty = entries.length > 0 ? wf.packages.find((p) => entries.every((e) => this.inPlanDir(p, e))) : undefined;
@@ -213,9 +384,13 @@ export class WorkflowService extends EventEmitter {
       errors: wf.errors,
       mode: wf.project.mode,
       packages,
+      completed,
+      prChecking: !!this.prCheck,
       remote: current ? await this.remoteView(root, branch) : undefined,
+      gitOp: gitOp.kind ? gitOp : undefined,
       running: this.active ? { wp: this.active.wp, ct: this.active.ct } : undefined,
       verifying: this.verifying ? { wp: this.verifying.wp, scope: this.verifying.scope } : undefined,
+      activities: this.activities,
       claudeExe: this.claudeExe,
       claudeError: this.claudeError,
       ghExe: resolveGh() ?? undefined,
@@ -235,9 +410,11 @@ export class WorkflowService extends EventEmitter {
   async startPackage(wp: string): Promise<{ message: string }> {
     const root = this.requireRoot();
     this.requireIdle();
+    await this.requireNoGitOp(root);
     const wf = this.reload();
     if (wf.errors.length) throw new UserError(`.workflow 파일 오류를 먼저 고치세요. ${wf.errors[0]}`);
     const pkg = this.pkgOf(wp);
+    this.requireNotMerged(root, wp);
     const branch = await currentBranch(root);
     if (branch === pkg.branch) return { message: `이미 ${pkg.branch} 브랜치예요.` };
 
@@ -247,42 +424,291 @@ export class WorkflowService extends EventEmitter {
       throw new UserError(`이 WP 계획 파일 외의 미커밋 변경이 있어 브랜치를 바꿀 수 없어요: ${foreign.slice(0, 5).map((e) => e.path).join(', ')}`);
     }
 
-    if (await refExists(root, `refs/heads/${pkg.branch}`)) {
-      if (entries.length) throw new UserError(`${pkg.branch} 브랜치가 이미 있어요. 계획 파일 변경을 정리한 뒤 다시 시도하세요.`);
-      await gitOk(root, ['switch', pkg.branch]);
-      return { message: `${pkg.branch} 브랜치로 전환했어요.` };
-    }
+    return this.gitTask('switch', 'WP 브랜치 준비 중', { wp, detail: pkg.branch }, async () => {
+      if (await refExists(root, `refs/heads/${pkg.branch}`)) {
+        if (entries.length) throw new UserError(`${pkg.branch} 브랜치가 이미 있어요. 계획 파일 변경을 정리한 뒤 다시 시도하세요.`);
+        await gitOk(root, ['switch', pkg.branch]);
+        return { message: `${pkg.branch} 브랜치로 전환했어요.` };
+      }
 
+      const remote = wf.project.remote;
+      const hasRemote = (await git(root, ['remote', 'get-url', remote])).code === 0;
+      if (hasRemote) {
+        const f = await git(root, ['fetch', remote, '--prune']);
+        if (f.code !== 0) throw new UserError(`원격(${remote})에서 최신 상태를 받아오지 못했어요: ${f.stderr.trim()}`);
+        if (await refExists(root, `refs/remotes/${remote}/${pkg.branch}`)) {
+          const r = await git(root, ['switch', '-c', pkg.branch, '--track', `${remote}/${pkg.branch}`]);
+          if (r.code !== 0) throw new UserError(`원격 브랜치를 이어받지 못했어요: ${r.stderr.trim()}`);
+          return { message: `원격에 있던 ${pkg.branch} 브랜치를 이어받았어요.` };
+        }
+      }
+
+      const baseRef = await resolveBaseRef(root, remote, pkg.base);
+      if (!baseRef) throw new UserError(`base 브랜치 ${pkg.base}를 찾지 못했어요.`);
+      // base(origin/master 등)를 upstream으로 잡지 않는다. 그냥 git push 하면 base로 올라가는 사고를 막는다.
+      const sw = await git(root, ['switch', '--no-track', '-c', pkg.branch, baseRef]);
+      if (sw.code !== 0) throw new UserError(`브랜치를 만들지 못했어요: ${sw.stderr.trim()}`);
+      // 같은 WP의 예전 Stacked 기록이 남아 있으면 지운다 (이번에는 base에서 시작).
+      if (this.store.getStack(root, wp)) this.store.setStack(root, wp, undefined);
+
+      let message = `${baseRef.replace(/^refs\/(remotes|heads)\//, '')}에서 ${pkg.branch} 브랜치를 만들었어요.`;
+      if ((await status(root)).length) {
+        await this.commitPlanFiles(root, pkg, `wf: ${pkg.id} 계획`);
+        message += ' 계획 파일을 Commit했어요.';
+      }
+      return { message };
+    });
+  }
+
+  // ───────────────────────── 브랜치 변경 ─────────────────────────
+
+  /** 로컬 브랜치 목록과 지금 전환할 수 없는 이유. 자동 stash·강제 전환·변경 폐기는 하지 않는다. */
+  async branchView(): Promise<BranchSwitchView> {
+    const root = this.requireRoot();
+    const wf = this.reload();
+    const current = await currentBranch(root);
+    const r = await git(root, ['for-each-ref', '--sort=refname', '--format=%(refname:short)', 'refs/heads']);
+    const branches = r.stdout
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((name) => ({ name, wp: wf.packages.find((p) => p.branch === name)?.id }));
+    const blockers: string[] = [];
+    const b = this.busy();
+    if (b) blockers.push(`${b} 끝난 뒤 바꿀 수 있어요.`);
+    const op = await gitOpState(root);
+    if (op.kind) blockers.push(`진행 중인 Git ${op.kind} 작업이 있어요. 먼저 마무리(계속 또는 취소)하세요.`);
+    const entries = await status(root);
+    if (entries.length) {
+      blockers.push(`미커밋 변경 ${entries.length}개가 있어요. 앱은 자동 stash·변경 폐기를 하지 않아요. Commit하거나 직접 정리한 뒤 바꾸세요.`);
+    }
+    return { current, branches, blockers, dirtyFiles: entries.map((e) => e.path) };
+  }
+
+  /** 로컬 브랜치로만 전환한다 (생성·삭제·이름 변경 없음). 조건은 실행 직전에 다시 검사한다. */
+  async switchBranch(name: string): Promise<{ message: string }> {
+    const root = this.requireRoot();
+    this.requireIdle();
+    await this.requireNoGitOp(root);
+    const view = await this.branchView();
+    if (!view.branches.some((b) => b.name === name)) throw new UserError(`로컬 브랜치 ${name}이 없어요. 앱은 브랜치를 새로 만들지 않아요.`);
+    if (name === view.current) return { message: `이미 ${name} 브랜치예요.` };
+    if (view.dirtyFiles.length) {
+      throw new UserError(`미커밋 변경이 있어 브랜치를 바꿀 수 없어요 (자동 stash·변경 폐기는 하지 않아요): ${view.dirtyFiles.slice(0, 10).join(', ')}${view.dirtyFiles.length > 10 ? ` 외 ${view.dirtyFiles.length - 10}개` : ''}`);
+    }
+    const r = await this.gitTask('switch', '브랜치 전환 중', { detail: `${view.current} → ${name}` }, () => git(root, ['switch', '--no-guess', name]));
+    if (r.code !== 0) throw new UserError(`브랜치를 바꾸지 못했어요: ${(r.stderr || r.stdout).trim()}`);
+    return { message: `${view.current} → ${name} 브랜치로 바꿨어요.` };
+  }
+
+  // ───────────────────────── Stacked Branch (선행 PR 브랜치 위에서 시작) ─────────────────────────
+
+  /** 임시 기반으로 쓸 수 없는 브랜치: 이 WP 브랜치, 대상·보호 브랜치, 앱이 만든 백업 브랜치 */
+  private isStackParentBlocked(name: string, pkg: PackageDef): boolean {
+    return name === pkg.branch || this.isProtectedBranch(name, pkg) || name.startsWith('wf-backup/');
+  }
+
+  private activeStack(root: string, wp: string) {
+    const rec = this.store.getStack(root, wp);
+    return rec && !rec.completed ? rec : undefined;
+  }
+
+  /** Stacked WP 상태. 저장된 기록(선행 브랜치·Stack Anchor)과 실제 Git 상태로 매번 계산한다 (네트워크 조회 없음). */
+  private async stackView(root: string, pkg: PackageDef, gitOp?: GitOpState): Promise<StackView | undefined> {
+    const rec = this.store.getStack(root, pkg.id);
+    if (!rec) return undefined;
+    const remote = this.wf!.project.remote;
+    const targetRef = (await resolveBaseRef(root, remote, rec.target)) ?? `refs/heads/${rec.target}`;
+    const parentRef = await resolveParentRef(root, remote, rec.parent);
+    const view: StackView = {
+      state: 'stacked',
+      target: rec.target,
+      targetRef: shortRef(targetRef),
+      parent: rec.parent,
+      parentRef: parentRef && shortRef(parentRef),
+      parentHash: parentRef ? await revParse(root, parentRef) : undefined,
+      anchor: rec.anchor,
+      commits: 0,
+      backups: rec.backups,
+      parentPr: rec.parentPr
+        ? { number: rec.parentPr.number, url: rec.parentPr.url, state: rec.parentPr.state, base: rec.parentPr.base, checkedAt: rec.parentPr.checkedAt, note: rec.parentPr.note, error: rec.parentPr.error, errorAt: rec.parentPr.errorAt }
+        : undefined,
+    };
+    if (rec.completed) return { ...view, state: 'rebased', completedAt: rec.completed.at };
+    const rb = this.store.getRebase(root);
+    if (gitOp?.kind === 'rebase' && rb && !rb.doneHead && rb.wp === pkg.id && (rb.mode === 'parent' || rb.mode === 'target')) return { ...view, state: 'conflict' };
+    const branchRef = `refs/heads/${rec.branch}`;
+    if (!(await refExists(root, branchRef)) || !(await isAncestor(root, rec.anchor, branchRef))) {
+      return {
+        ...view,
+        state: 'broken',
+        reason: `Stack Anchor ${rec.anchor.slice(0, 7)}가 ${rec.branch}의 조상이 아니에요. 앱 밖에서 브랜치가 바뀌었을 수 있어요. 백업 브랜치나 git reflog로 확인하세요.`,
+      };
+    }
+    view.commits = Number((await git(root, ['rev-list', '--count', `${rec.anchor}..${branchRef}`])).stdout.trim()) || 0;
+    // Ready to Rebase는 연결된 선행 PR이 실제 MERGED로 확인됐을 때만. 트리 일치는 '변경 포함' 근거일 뿐이다.
+    if (parentPrConfirmed(rec)) return { ...view, state: 'ready', reason: `GitHub ${rec.parentPr!.repo} PR #${rec.parentPr!.number} MERGED 확인` };
+    const included = await anchorMergedInto(root, rec.anchor, targetRef);
+    if (included) return { ...view, state: 'included', reason: `${included}. 선행 PR Merge는 아직 확인하지 못했어요.` };
+    if (view.parentHash && view.parentHash !== rec.anchor) return { ...view, state: 'parent-updated' };
+    return view;
+  }
+
+  /**
+   * 선행 PR 확인: 정확한 GitHub 저장소에서, 기록된 선행 브랜치 → 최종 대상 PR을 확인해 기록한다.
+   * 저장된 번호가 있으면 번호로만 조회하고(선행 브랜치가 지워져도 가능), 없으면 검색해 정확히 하나일 때만 연결한다.
+   * 조회 실패는 이전 확인 값을 지우지 않고 오류만 남긴다. merged는 실제 MERGED이고 브랜치·base가 맞을 때만 true다.
+   */
+  private async checkParentPr(root: string, wp: string): Promise<{ merged: boolean; reason: string; failed?: boolean }> {
+    const rec = this.store.getStack(root, wp);
+    if (!rec) return { merged: false, reason: 'Stacked 기록이 없어요.' };
+    const remote = this.wf!.project.remote;
+    const exe = resolveGh();
+    const url = await git(root, ['remote', 'get-url', remote]);
+    const repo = process.env.WF_GH_REPO ?? (url.code === 0 ? githubRepoFromUrl(url.stdout) : null);
+    const prev = rec.parentPr;
+    const at = new Date().toISOString();
+    const save = (pr: ParentPrRecord) => {
+      const cur = this.store.getStack(root, wp);
+      if (cur) this.store.setStack(root, wp, { ...cur, parentPr: pr });
+    };
+    const fail = (why: string) => {
+      if (prev) save({ ...prev, error: why, errorAt: at });
+      return { merged: false, reason: why, failed: true };
+    };
+    if (!exe) return fail('GitHub CLI(gh)를 찾지 못해 선행 PR Merge를 확인할 수 없어요.');
+    if (!repo) return fail(`원격 ${remote}이 GitHub 저장소가 아니라 선행 PR Merge를 확인할 수 없어요.`);
+    if (prev?.repo && prev.repo !== repo) return fail(`연결된 선행 PR은 ${prev.repo} 저장소인데 지금 원격은 ${repo}예요. 자동으로 판정하지 않아요.`);
+    let d: PrDetail;
+    try {
+      if (prev?.number) d = await viewPr(exe, root, repo, prev.number);
+      else {
+        const cands = (await listPrsForHead(exe, root, repo, rec.parent)).filter((c) => c.headRefName === rec.parent && c.baseRefName === rec.target);
+        if (cands.length !== 1) {
+          const note =
+            cands.length === 0
+              ? `${repo}에서 ${rec.parent} → ${rec.target} PR을 찾지 못했어요.`
+              : `${rec.parent} → ${rec.target} PR이 ${cands.length}개(${cands.map((c) => `#${c.number}`).join(', ')})라 자동으로 고르지 않았어요.`;
+          save({ repo, checkedAt: at, note });
+          return { merged: false, reason: note };
+        }
+        d = cands[0];
+      }
+    } catch (e) {
+      return fail((e as Error).message.split('\n')[0]);
+    }
+    let why: string | undefined;
+    if (d.headRefName !== rec.parent) why = `연결된 PR #${d.number}의 브랜치(${d.headRefName})가 선행 브랜치 ${rec.parent}와 달라요.`;
+    else if (d.baseRefName !== rec.target) why = `선행 PR #${d.number}의 base(${d.baseRefName})가 최종 대상 ${rec.target}와 달라요.`;
+    else if (d.state === 'OPEN') why = `선행 PR #${d.number}이 아직 열려 있어요${d.isDraft ? ' (Draft)' : ''}.`;
+    else if (d.state === 'CLOSED') why = `선행 PR #${d.number}이 병합 없이 닫혔어요.`;
+    save({
+      repo,
+      number: d.number,
+      url: d.url,
+      state: d.state,
+      isDraft: d.isDraft,
+      head: d.headRefName,
+      base: d.baseRefName,
+      mergedAt: d.mergedAt ?? undefined,
+      checkedAt: at,
+      note: why,
+    });
+    return why ? { merged: false, reason: why } : { merged: true, reason: `GitHub ${repo} PR #${d.number} MERGED 확인` };
+  }
+
+  /** [Start Stacked] 확인: 선행 브랜치 후보, 고른 브랜치의 Stack Anchor와 선행 PR Commit, 차단 사유. 브랜치는 만들지 않는다. */
+  async stackStartPlan(wp: string, parent?: string): Promise<StackStartPlan> {
+    const root = this.requireRoot();
+    const wf = this.reload();
+    const pkg = this.pkgOf(wp);
     const remote = wf.project.remote;
+    const blockers: string[] = [];
+    const warnings: string[] = [];
+    if (wf.errors.length) blockers.push(`.workflow 파일 오류를 먼저 고치세요. ${wf.errors[0]}`);
+    const mergedWhy = this.mergedReason(root, wp);
+    if (mergedWhy) blockers.push(mergedWhy);
+    const b = this.busy();
+    if (b) blockers.push(b);
+    const op = await gitOpState(root);
+    if (op.kind) blockers.push(op.guide ?? `진행 중인 Git ${op.kind} 작업이 있어요. 먼저 마무리하세요.`);
     const hasRemote = (await git(root, ['remote', 'get-url', remote])).code === 0;
     if (hasRemote) {
-      const f = await git(root, ['fetch', remote, '--prune']);
-      if (f.code !== 0) throw new UserError(`원격(${remote})에서 최신 상태를 받아오지 못했어요: ${f.stderr.trim()}`);
-      if (await refExists(root, `refs/remotes/${remote}/${pkg.branch}`)) {
-        const r = await git(root, ['switch', '-c', pkg.branch, '--track', `${remote}/${pkg.branch}`]);
-        if (r.code !== 0) throw new UserError(`원격 브랜치를 이어받지 못했어요: ${r.stderr.trim()}`);
-        return { message: `원격에 있던 ${pkg.branch} 브랜치를 이어받았어요.` };
+      const f = await git(root, ['fetch', remote, '--prune'], { GIT_TERMINAL_PROMPT: '0' });
+      if (f.code !== 0) blockers.push(`Fetch에 실패했어요: ${f.stderr.trim().split('\n').pop()}`);
+    }
+    if (await refExists(root, `refs/heads/${pkg.branch}`)) blockers.push(`${pkg.branch} 브랜치가 이미 있어요. Stacked로 새로 시작할 수 없어요.`);
+    else if (hasRemote && (await refExists(root, `refs/remotes/${remote}/${pkg.branch}`))) blockers.push(`원격에 ${pkg.branch}가 이미 있어요. [작업 시작]으로 이어받으세요.`);
+    const foreign = (await status(root)).filter((e) => !this.inPlanDir(pkg, e));
+    if (foreign.length) blockers.push(`작업 트리가 깨끗하지 않아요 (이 WP 계획 파일 외 변경): ${foreign.slice(0, 5).map((e) => e.path).join(', ')}`);
+
+    const refs = await git(root, ['for-each-ref', '--format=%(refname)', 'refs/heads', `refs/remotes/${remote}`]);
+    const names = new Set<string>();
+    for (const r of refs.stdout.split(/\r?\n/).filter(Boolean)) {
+      const n = r.startsWith('refs/heads/') ? r.slice('refs/heads/'.length) : r.slice(`refs/remotes/${remote}/`.length);
+      if (n && n !== 'HEAD' && !this.isStackParentBlocked(n, pkg)) names.add(n);
+    }
+    const plan: StackStartPlan = { wp, branch: pkg.branch, target: pkg.base, candidates: [...names].sort(), parentCommits: [], blockers, warnings };
+    if (!parent) {
+      blockers.push('임시 기반으로 쓸 선행 브랜치를 고르세요.');
+      return plan;
+    }
+    plan.parent = parent;
+    if (this.isStackParentBlocked(parent, pkg)) blockers.push(`${parent}는 임시 기반으로 쓸 수 없어요 (이 WP 브랜치·대상·보호·백업 브랜치).`);
+    const parentRef = await resolveParentRef(root, remote, parent);
+    if (!parentRef) {
+      blockers.push(`선행 브랜치 ${parent}를 찾지 못했어요.`);
+      return plan;
+    }
+    plan.parentRef = shortRef(parentRef);
+    plan.anchor = await revParse(root, parentRef);
+    const targetRef = await resolveBaseRef(root, remote, pkg.base);
+    if (!targetRef) blockers.push(`최종 대상 브랜치 ${pkg.base}를 찾지 못했어요.`);
+    else {
+      plan.parentCommits = (await commitsIn(root, [`${targetRef}..${parentRef}`])).map(({ hash, subject }) => ({ hash, subject }));
+      if (!plan.parentCommits.length) warnings.push(`${parent}에는 ${pkg.base}에 없는 Commit이 없어요. Stacked 없이 [작업 시작]으로 충분할 수 있어요.`);
+      else if (plan.anchor && (await anchorMergedInto(root, plan.anchor, targetRef))) warnings.push(`${parent}의 변경은 이미 ${pkg.base}에 들어간 것으로 보여요. [작업 시작]을 쓰는 편이 맞을 수 있어요.`);
+    }
+    if (hasRemote && parentRef.startsWith('refs/heads/')) warnings.push(`${parent}는 로컬에만 있는 브랜치예요. 선행 PR 브랜치라면 원격 상태와 다를 수 있어요.`);
+    if (plan.anchor) {
+      warnings.push(
+        `작업 시작 기준 Commit(Stack Anchor)은 ${plan.parentRef} ${plan.anchor.slice(0, 7)}예요. 구현 Commit은 ${pkg.branch}에만 쌓이고 ${parent}에는 들어가지 않아요. 선행 PR이 병합되면 Stack Anchor 이후 Commit만 ${pkg.base}로 옮겨요.`,
+      );
+    }
+    return plan;
+  }
+
+  /** 확인한 선행 브랜치 해시(Stack Anchor)에서 WP 브랜치를 만들고 Stacked 기록을 남긴다. */
+  async startStacked(wp: string, parent: string, expectedAnchor: string): Promise<{ message: string }> {
+    const root = this.requireRoot();
+    this.requireIdle();
+    await this.requireNoGitOp(root);
+    const plan = await this.stackStartPlan(wp, parent);
+    if (plan.blockers.length) throw new UserError(plan.blockers.join(' '));
+    if (!plan.anchor || plan.anchor !== expectedAnchor) throw new UserError('확인한 이후 선행 브랜치가 바뀌었어요. [Start Stacked]를 다시 확인하세요.');
+    const pkg = this.pkgOf(wp);
+    const anchor = plan.anchor;
+    return this.gitTask('switch', 'Stacked WP 브랜치 준비 중', { wp, detail: `${pkg.branch} ← ${plan.parentRef}` }, async () => {
+      // 선행 브랜치를 upstream으로 잡지 않는다. 그냥 git push 하면 선행 PR 브랜치로 올라가는 사고를 막는다.
+      const sw = await git(root, ['switch', '--no-track', '-c', pkg.branch, anchor]);
+      if (sw.code !== 0) throw new UserError(`브랜치를 만들지 못했어요: ${sw.stderr.trim()}`);
+      const now = new Date().toISOString();
+      this.store.setStack(root, wp, { wp, branch: pkg.branch, target: pkg.base, parent, anchor, createdAt: now, updatedAt: now, backups: [] });
+      // 가능하면 지금 선행 PR 번호를 연결해 둔다 (선행 브랜치가 나중에 지워져도 번호로 확인). 실패해도 시작은 막지 않는다.
+      await this.checkParentPr(root, wp).catch(() => undefined);
+      let message = `${plan.parentRef}(${anchor.slice(0, 7)})에서 ${pkg.branch}를 만들었어요. Stacked 상태이고 최종 대상은 ${pkg.base}예요.`;
+      if ((await status(root)).length) {
+        await this.commitPlanFiles(root, pkg, `wf: ${pkg.id} 계획`);
+        message += ' 계획 파일을 Commit했어요.';
       }
-    }
-
-    const baseRef = await resolveBaseRef(root, remote, pkg.base);
-    if (!baseRef) throw new UserError(`base 브랜치 ${pkg.base}를 찾지 못했어요.`);
-    // base(origin/master 등)를 upstream으로 잡지 않는다. 그냥 git push 하면 base로 올라가는 사고를 막는다.
-    const sw = await git(root, ['switch', '--no-track', '-c', pkg.branch, baseRef]);
-    if (sw.code !== 0) throw new UserError(`브랜치를 만들지 못했어요: ${sw.stderr.trim()}`);
-
-    let message = `${baseRef.replace(/^refs\/(remotes|heads)\//, '')}에서 ${pkg.branch} 브랜치를 만들었어요.`;
-    if ((await status(root)).length) {
-      await this.commitPlanFiles(root, pkg, `wf: ${pkg.id} 계획`);
-      message += ' 계획 파일을 Commit했어요.';
-    }
-    return { message };
+      return { message };
+    });
   }
 
   /** 현재 WP의 계획 파일 변경만 Commit한다. */
   async commitPlan(wp: string): Promise<{ hash: string }> {
     const root = this.requireRoot();
     this.requireIdle();
+    await this.requireNoGitOp(root);
     this.reload();
     const pkg = this.pkgOf(wp);
     if ((await currentBranch(root)) !== pkg.branch) throw new UserError(`${pkg.branch} 브랜치에서만 계획 변경을 Commit할 수 있어요.`);
@@ -290,7 +716,7 @@ export class WorkflowService extends EventEmitter {
     if (!entries.length) throw new UserError('Commit할 계획 변경이 없어요.');
     const foreign = entries.filter((e) => !this.inPlanDir(pkg, e));
     if (foreign.length) throw new UserError(`계획 파일 외의 변경이 섞여 있어요: ${foreign.slice(0, 5).map((e) => e.path).join(', ')}`);
-    return { hash: await this.commitPlanFiles(root, pkg, `wf: ${pkg.id} 계획 변경`) };
+    return { hash: await this.gitTask('commit', '계획 Commit 중', { wp }, () => this.commitPlanFiles(root, pkg, `wf: ${pkg.id} 계획 변경`)) };
   }
 
   private async commitPlanFiles(root: string, pkg: PackageDef, subject: string): Promise<string> {
@@ -318,18 +744,23 @@ export class WorkflowService extends EventEmitter {
   async start(wp: string, ct: string): Promise<void> {
     const root = this.requireRoot();
     this.requireIdle();
+    await this.requireNoGitOp(root);
     const snap = await this.snapshot();
     const { pkg, task } = this.find(wp, ct);
-    if (snap.claudeError) throw new UserError(snap.claudeError);
     if (snap.errors.length) throw new UserError(`.workflow 파일 오류를 먼저 고치세요. ${snap.errors[0]}`);
     const pv = snap.packages.find((p) => p.id === wp)!;
     const view = pv.tasks.find((t) => t.id === ct)!;
+    this.requireNotMerged(root, wp);
+    this.requireNoLostBefore(pkg, ct, new Map(pv.tasks.filter((t) => t.lost).map((t) => [t.id, t.lost!])));
+    this.requireGuideClear(pkg, ct, pv.guide);
+    if (snap.claudeError) throw new UserError(snap.claudeError);
     if (view.state === 'done') throw new UserError(`${ct}는 이미 Commit됐어요 (${view.hash?.slice(0, 7)}).`);
     const firstUndone = pv.tasks.find((t) => t.state !== 'done');
     if (firstUndone && firstUndone.id !== ct) throw new UserError(`앞선 작업 ${firstUndone.id}를 먼저 완료하세요.`);
     if (snap.branch !== pkg.branch) throw new UserError(`현재 브랜치(${snap.branch})가 이 작업의 브랜치(${pkg.branch})와 달라요.`);
     if (!snap.clean) throw new UserError(`커밋하지 않은 변경이 있어 실행할 수 없어요: ${snap.dirtyFiles.slice(0, 5).join(', ')}`);
     const rv = snap.remote;
+    if (rv?.rewriteNeeded) throw new UserError('Rebase로 이력이 바뀌어 원격 브랜치와 달라요. [이력 덮어쓰기 Push]를 하거나 확인한 뒤 실행하세요.');
     if (rv?.behind) throw new UserError(`원격 ${rv.remote}/${pkg.branch}에 로컬에 없는 Commit이 ${rv.behind}개 있어요. 먼저 받아온 뒤 실행하세요.`);
     if (snap.mode === 'team' && rv?.hasRemote && rv.ahead > 0) {
       throw new UserError(`Push하지 않은 Commit이 ${rv.ahead}개 있어요. team 모드에서는 Push한 뒤 다음 작업을 실행해요.`);
@@ -344,8 +775,12 @@ export class WorkflowService extends EventEmitter {
   async revise(wp: string, ct: string, req: ReviseRequest): Promise<void> {
     const root = this.requireRoot();
     this.requireIdle();
+    await this.requireNoGitOp(root);
     this.reload();
     const { pkg, task } = this.find(wp, ct);
+    this.requireNotMerged(root, wp);
+    this.requireNoLostBefore(pkg, ct, await this.lostAfterRebase(root, pkg));
+    this.requireGuideClear(pkg, ct, await this.guideView(root, pkg, await deriveDone(root, pkg, this.wf!.project), false));
     const rec = this.store.getSession(root, wp, ct);
     if (!rec) throw new UserError(`${ct}의 Claude 세션이 없어요. 먼저 실행하세요.`);
     const [branch, head] = await Promise.all([currentBranch(root), headHash(root)]);
@@ -399,13 +834,23 @@ export class WorkflowService extends EventEmitter {
       classify: makeClassifier(allow, protect),
     });
     this.active = { wp: pkg.id, ct: task.id, run };
+    const actId = this.beginActivity({ kind: 'claude', label: resume ? 'Claude 수정 요청 실행 중' : 'Claude 실행 중', wp: pkg.id, target: task.id, cancellable: true });
     run.on('event', (event: RunEvent) => {
+      if (event.type !== 'started' && event.type !== 'done') this.touchActivity(actId);
       if (event.type === 'done') {
         this.active = undefined;
+        this.endActivity(actId);
         const rec = this.store.getSession(root, pkg.id, task.id);
         if (rec) this.store.setSession(root, pkg.id, task.id, { ...rec, runs: rec.runs + 1, lastOutcome: event.outcome });
       }
-      const msg: RunEventMessage = { wp: pkg.id, ct: task.id, event };
+      const msg: RunEventMessage = { wp: pkg.id, ct: task.id, event, seq: ++this.runSeq };
+      // 새 실행이면 로그를 새로 시작하고, 수정 요청은 이어 붙인다 (화면과 같은 규칙).
+      const logKey = `${pkg.id}/${task.id}`;
+      if (event.type === 'started' && !event.resume) this.runLogs.set(logKey, []);
+      const buf = this.runLogs.get(logKey) ?? [];
+      buf.push(msg);
+      if (buf.length > WorkflowService.RUN_LOG_MAX) buf.splice(0, buf.length - WorkflowService.RUN_LOG_MAX);
+      this.runLogs.set(logKey, buf);
       this.emit('run-event', msg);
       // Claude가 정상 종료하고 변경이 있으면 검증을 자동으로 시작한다.
       if (event.type === 'done' && event.outcome === 'success' && task.verify.some((v) => v.kind === 'run')) {
@@ -439,6 +884,7 @@ export class WorkflowService extends EventEmitter {
   async verify(wp: string, scope: string): Promise<void> {
     const root = this.requireRoot();
     this.requireIdle();
+    await this.requireNoGitOp(root);
     this.reload();
     const pkg = this.pkgOf(wp);
     if ((await currentBranch(root)) !== pkg.branch) throw new UserError(`${pkg.branch} 브랜치에서만 검증할 수 있어요.`);
@@ -460,7 +906,13 @@ export class WorkflowService extends EventEmitter {
     const env = ue.engineRoot && !process.env.UE_ROOT ? { UE_ROOT: ue.engineRoot } : undefined;
     const run = new VerifyRun({ cwd: root, items, timeoutMs: this.wf!.project.verifyTimeoutMinutes * 60_000, logFile, env });
     this.verifying = { wp, scope, run };
+    const actId = this.beginActivity({ kind: 'verify', label: scope === PACKAGE_SCOPE ? '통합 검증 실행 중' : '검증 실행 중', wp, target: scope, cancellable: true });
     run.on('event', async (event: VerifyEvent) => {
+      if (event.type === 'output' || event.type === 'check-start') this.touchActivity(actId);
+      if (event.type === 'check-start') {
+        const a = this.acts.get(actId);
+        if (a) a.detail = `${event.index + 1}/${items.length} ${event.name}`;
+      }
       if (event.type === 'done') {
         // 검증 도중 작업 트리가 바뀌었으면 결과를 저장하지 않는다.
         const after = await treeFingerprint(root).catch(() => '');
@@ -468,6 +920,7 @@ export class WorkflowService extends EventEmitter {
           this.store.setVerify(root, wp, scope, { fingerprint, results: event.results, at: new Date().toISOString(), logFile });
         }
         this.verifying = undefined;
+        this.endActivity(actId);
       }
       const msg: VerifyEventMessage = { wp, scope, event };
       this.emit('verify-event', msg);
@@ -497,6 +950,8 @@ export class WorkflowService extends EventEmitter {
     const blockers: string[] = [];
     const b = this.busy();
     if (b) blockers.push(b);
+    const op = await gitOpState(root);
+    if (op.kind) blockers.push(`진행 중인 Git ${op.kind} 작업이 있어요.`);
     const rec = this.store.getSession(root, wp, ct);
     if (!rec) blockers.push('이 작업의 Claude 실행 기록이 없어요.');
     else {
@@ -586,6 +1041,11 @@ export class WorkflowService extends EventEmitter {
   /** 승인 후 trailer Commit. 검사를 다시 수행하고 통과해야 Commit한다. Push는 하지 않는다. */
   async commit(wp: string, ct: string, req: CommitRequest): Promise<{ hash: string }> {
     const root = this.requireRoot();
+    this.reload();
+    const pkg = this.pkgOf(wp);
+    this.requireNotMerged(root, wp);
+    this.requireNoLostBefore(pkg, ct, await this.lostAfterRebase(root, pkg));
+    this.requireGuideClear(pkg, ct, await this.guideView(root, pkg, await deriveDone(root, pkg, this.wf!.project), false));
     const view = await this.changes(wp, ct);
     if (view.blockers.length) throw new UserError(view.blockers.join(' '));
     if (view.needsOutOfScopeApproval && !req.approveOutOfScope) throw new UserError('범위 밖 변경을 승인해야 Commit할 수 있어요.');
@@ -603,14 +1063,16 @@ export class WorkflowService extends EventEmitter {
       paths.add(f.path);
       if (f.origPath) paths.add(f.origPath);
     }
-    await gitOk(root, ['add', '-A', '--', ...paths], { GIT_LITERAL_PATHSPECS: '1' });
-    await this.commitWithMessage(root, `${ct}: ${subject}\n\n${view.commitTrailers.join('\n')}\n`, [...paths]);
+    return this.gitTask('commit', 'Commit 중', { wp, target: ct }, async () => {
+      await gitOk(root, ['add', '-A', '--', ...paths], { GIT_LITERAL_PATHSPECS: '1' });
+      await this.commitWithMessage(root, `${ct}: ${subject}\n\n${view.commitTrailers.join('\n')}\n`, [...paths]);
 
-    const hash = (await gitOk(root, ['rev-parse', 'HEAD'])).trim();
-    const check = (await gitOk(root, ['log', '-1', `--format=%(trailers:key=${TRAILER_TASK},valueonly)`])).trim();
-    if (check !== ct) throw new UserError(`Commit은 됐지만 trailer를 확인하지 못했어요 (${hash.slice(0, 7)}). git log를 확인하세요.`);
-    this.store.deleteSession(root, wp, ct);
-    return { hash };
+      const hash = (await gitOk(root, ['rev-parse', 'HEAD'])).trim();
+      const check = (await gitOk(root, ['log', '-1', `--format=%(trailers:key=${TRAILER_TASK},valueonly)`])).trim();
+      if (check !== ct) throw new UserError(`Commit은 됐지만 trailer를 확인하지 못했어요 (${hash.slice(0, 7)}). git log를 확인하세요.`);
+      this.store.deleteSession(root, wp, ct);
+      return { hash };
+    });
   }
 
   // ───────────────────────── 원격·PR ─────────────────────────
@@ -620,7 +1082,7 @@ export class WorkflowService extends EventEmitter {
     this.reload();
     const remote = this.wf!.project.remote;
     if ((await git(root, ['remote', 'get-url', remote])).code !== 0) throw new UserError(`원격 ${remote}이 설정되지 않았어요.`);
-    const r = await git(root, ['fetch', remote, '--prune']);
+    const r = await this.gitTask('fetch', 'Fetch 중', { detail: remote }, () => git(root, ['fetch', remote, '--prune']));
     if (r.code !== 0) throw new UserError(`원격 상태를 받아오지 못했어요: ${r.stderr.trim()}`);
   }
 
@@ -630,14 +1092,472 @@ export class WorkflowService extends EventEmitter {
     this.requireIdle();
     this.reload();
     const pkg = this.pkgOf(wp);
+    await this.requireNoGitOp(root);
     if ((await currentBranch(root)) !== pkg.branch) throw new UserError(`${pkg.branch} 브랜치에서만 Push할 수 있어요.`);
     const remote = this.wf!.project.remote;
     if ((await git(root, ['remote', 'get-url', remote])).code !== 0) throw new UserError(`원격 ${remote}이 설정되지 않았어요.`);
-    const r = await git(root, ['push', '-u', remote, pkg.branch]);
+    const plan = await this.pushPlan(wp);
+    if (plan.mode === 'rewrite') throw new UserError('Rebase로 이력이 바뀌어 일반 Push를 할 수 없어요. [이력 덮어쓰기 Push]로 따로 승인하세요.');
+    if (plan.mode === 'blocked') throw new UserError(`Push하지 못했어요. Commit은 로컬에 그대로 있어요.\n${plan.reasons.join('\n')}`);
+    if (plan.mode === 'nothing') return { output: '원격과 같아요. Push할 Commit이 없어요.' };
+    const r = await this.gitTask('push', 'Push 중', { wp, detail: `${remote}/${pkg.branch}` }, () => git(root, ['push', '-u', remote, pkg.branch]));
     if (r.code !== 0) {
       const err = r.stderr.trim();
       const hint = /rejected|non-fast-forward|fetch first/i.test(err) ? ' 원격에 로컬에 없는 Commit이 있어요. 받아와서 합친 뒤 다시 Push하세요.' : '';
       throw new UserError(`Push하지 못했어요. Commit은 로컬에 그대로 있어요.${hint}\n${err}`);
+    }
+    return { output: (r.stderr + r.stdout).trim() };
+  }
+
+  // ───────────────────────── 최신 base 반영 (Rebase) ─────────────────────────
+
+  /**
+   * 마지막 Rebase 전에 완료였는데 지금 branch·base 어디에서도 완료 trailer Commit을 찾지 못한 CT
+   * (CT → Rebase 전 근거 해시). 기록은 store에 남으므로 앱을 다시 켜도 같은 결과다.
+   */
+  private async lostAfterRebase(root: string, pkg: PackageDef, done?: Map<string, DoneInfo>): Promise<Map<string, { hash: string; origHead: string }>> {
+    const lost = new Map<string, { hash: string; origHead: string }>();
+    const rec = this.store.getRebase(root);
+    if (!rec?.doneHead || rec.wp !== pkg.id || !rec.doneBefore) return lost;
+    // Merge가 확인된 WP는 PR Merge가 완료 근거라 확인 필요로 막지 않는다 (실행 자체가 막혀 있다).
+    if (this.mergedReason(root, pkg.id)) return lost;
+    done ??= await deriveDone(root, pkg, this.wf!.project);
+    for (const t of pkg.tasks) {
+      const hash = rec.doneBefore[t.id];
+      if (hash && !done.has(t.id)) lost.set(t.id, { hash, origHead: rec.origHead });
+    }
+    return lost;
+  }
+
+  /** PR Merge가 확인된 WP면 이유를, 아니면 undefined. */
+  private mergedReason(root: string, wp: string): string | undefined {
+    const r = this.store.prLinks(root)[wp];
+    if (r?.state !== 'merged') return undefined;
+    return `${wp}는 PR #${r.number}이 Merge돼 완료된 WP예요. 실행·Commit·Rebase하지 않아요. 후속 작업은 새 WP로 진행하세요.`;
+  }
+
+  private requireNotMerged(root: string, wp: string) {
+    const m = this.mergedReason(root, wp);
+    if (m) throw new UserError(m);
+  }
+
+  /** 완료 기록을 잃은 CT 자신과, 그 CT를 건너뛰는 뒤쪽 CT의 실행·수정·Commit을 막는다. */
+  private requireNoLostBefore(pkg: PackageDef, ct: string, lost: Map<string, { hash: string }>) {
+    if (!lost.size) return;
+    const idx = pkg.tasks.findIndex((t) => t.id === ct);
+    const hit = pkg.tasks.find((t, i) => i <= idx && lost.has(t.id));
+    if (!hit) return;
+    const which = hit.id === ct ? `${ct}는` : `앞선 작업 ${hit.id}가`;
+    throw new UserError(
+      `${which} 확인 필요 상태예요: Rebase 후 완료 기록을 찾지 못함 (Rebase 전 ${lost.get(hit.id)!.hash.slice(0, 7)}). 이미 구현된 작업을 다시 실행하지 않도록 막았어요. 완료 trailer Commit을 복구한 뒤 실행하세요.`,
+    );
+  }
+
+  /** 새 Rebase가 이전 Rebase 기록(완료였던 CT 목록)을 덮어쓰지 않게, 확인 필요 CT가 남아 있으면 막는다. */
+  private async prevRebaseLostBlocker(root: string): Promise<string | undefined> {
+    const prev = this.store.getRebase(root);
+    const pkg = prev && this.wf!.packages.find((p) => p.id === prev.wp);
+    const lost = pkg ? await this.lostAfterRebase(root, pkg) : new Map();
+    if (!lost.size) return undefined;
+    return `이전 Rebase 후 완료 기록을 찾지 못한 CT가 있어요 (${prev!.wp}: ${[...lost.keys()].join(', ')}). 그 기록을 덮어쓰지 않도록 먼저 복구해야 다시 Rebase할 수 있어요.`;
+  }
+
+  private isProtectedBranch(branch: string, pkg: PackageDef): boolean {
+    return branch === pkg.base || branch === this.wf!.project.base || ['main', 'master', 'develop'].includes(branch);
+  }
+
+  /**
+   * Fetch 후 Rebase 계획과 차단 사유. 실제 Rebase는 하지 않는다.
+   * base: 최신 base 위로, parent: 갱신된 선행 브랜치 위로, target: 선행 PR 병합 후 최종 대상 위로 (둘 다 Stack Anchor 이후 Commit만).
+   */
+  async rebasePlan(wp: string, mode: RebaseMode = 'base'): Promise<RebasePlan> {
+    const root = this.requireRoot();
+    this.reload();
+    const pkg = this.pkgOf(wp);
+    const remote = this.wf!.project.remote;
+    const blockers: string[] = [];
+    const warnings: string[] = [];
+    const b = this.busy();
+    if (b) blockers.push(b);
+    const op = await gitOpState(root);
+    if (op.kind) blockers.push(op.guide ?? `진행 중인 Git ${op.kind} 작업이 있어요. 먼저 마무리하세요.`);
+    const branch = await currentBranch(root);
+    if (branch !== pkg.branch) blockers.push(`${pkg.branch} 브랜치에서만 실행할 수 있어요 (현재 ${branch}).`);
+    if (this.isProtectedBranch(branch, pkg)) blockers.push(`${branch}는 보호 브랜치라 Rebase하지 않아요.`);
+    const entries = await status(root);
+    if (entries.length) blockers.push(`작업 트리나 인덱스에 변경이 있어요: ${entries.slice(0, 5).map((e) => e.path).join(', ')}`);
+    const lostBlock = await this.prevRebaseLostBlocker(root);
+    if (lostBlock) blockers.push(lostBlock);
+    const mergedWhy = this.mergedReason(root, wp);
+    if (mergedWhy) blockers.push(mergedWhy);
+    const stack = this.activeStack(root, wp);
+    if (mode === 'base' && stack) {
+      blockers.push(
+        `Stacked WP예요 (임시 기반 ${stack.parent}). 최신 ${pkg.base}를 그대로 반영하면 선행 브랜치 Commit이 섞여요. 선행 PR 병합 전에는 [Update from Parent], 병합 후에는 [Rebase onto Target]을 쓰세요.`,
+      );
+    }
+    if (mode !== 'base' && !stack) blockers.push('Stacked WP가 아니에요. [최신 base 반영]을 쓰세요.');
+    const stacked = mode !== 'base' ? stack : undefined;
+    if (stacked && !(await isAncestor(root, stacked.anchor, 'HEAD'))) {
+      blockers.push(`Stack Anchor ${stacked.anchor.slice(0, 7)}가 현재 브랜치의 조상이 아니에요. 앱 밖에서 브랜치가 바뀌었을 수 있어요. 백업 브랜치나 git reflog로 확인하세요.`);
+    }
+
+    const head = await headHash(root);
+    let baseHash = '';
+    let behind = 0;
+    let rewrite: { hash: string; subject: string }[] = [];
+    let remoteHash: string | undefined;
+    const targetRef = `refs/remotes/${remote}/${pkg.base}`;
+    let ontoName = `${remote}/${pkg.base}`;
+    if ((await git(root, ['remote', 'get-url', remote])).code !== 0) blockers.push(`원격 ${remote}이 없어 최신 base를 받을 수 없어요.`);
+    else {
+      const f = await git(root, ['fetch', remote, '--prune'], { GIT_TERMINAL_PROMPT: '0' });
+      if (f.code !== 0) blockers.push(`Fetch에 실패했어요: ${f.stderr.trim().split('\n').pop()}`);
+      let ontoRef: string | undefined = targetRef;
+      if (stacked && mode === 'parent') {
+        ontoRef = await resolveParentRef(root, remote, stacked.parent);
+        ontoName = ontoRef ? shortRef(ontoRef) : stacked.parent;
+      }
+      baseHash = (ontoRef && (await revParse(root, ontoRef))) || '';
+      if (!baseHash) blockers.push(mode === 'parent' ? `선행 브랜치 ${ontoName}를 찾지 못했어요 (삭제됐다면 병합 여부를 확인하세요).` : `원격 base ${remote}/${pkg.base}를 찾지 못했어요.`);
+      else if (!stacked) {
+        behind = Number((await git(root, ['rev-list', '--count', `HEAD..${baseHash}`])).stdout.trim()) || 0;
+        rewrite = (await commitsIn(root, [`${baseHash}..HEAD`])).map(({ hash, subject }) => ({ hash, subject }));
+        if (behind === 0) blockers.push(`이미 최신 ${remote}/${pkg.base}(${baseHash.slice(0, 7)})를 포함하고 있어요.`);
+        else warnings.push(...(await this.skippedCommitWarnings(root, pkg, baseHash, `${remote}/${pkg.base}`)));
+      } else {
+        const anchor = stacked.anchor;
+        rewrite = (await commitsIn(root, [`${anchor}..HEAD`])).map(({ hash, subject }) => ({ hash, subject }));
+        behind = Number((await git(root, ['rev-list', '--count', `HEAD..${baseHash}`])).stdout.trim()) || 0;
+        if (mode === 'parent') {
+          if (baseHash === anchor) blockers.push(`선행 브랜치 ${ontoName}에 새 Commit이 없어요 (Stack Anchor ${anchor.slice(0, 7)}).`);
+          else if (!(await isAncestor(root, anchor, baseHash))) warnings.push(`선행 브랜치 이력이 바뀌었어요 (force push 등). Stack Anchor 이후 구현 Commit만 새 ${ontoName} 위로 옮겨요.`);
+          if (await anchorMergedInto(root, anchor, targetRef)) warnings.push(`선행 변경이 이미 ${pkg.base}에 들어 있어요 (트리 일치). 선행 PR Merge가 확인되면 [Rebase onto Target]을 쓰는 편이 맞아요.`);
+        } else {
+          // 선행 PR이 실제 MERGED여야 옮긴다. 트리 일치(변경 포함)만으로는 허용하지 않는다.
+          const pr = await this.checkParentPr(root, wp);
+          const included = await anchorMergedInto(root, anchor, baseHash);
+          if (!pr.merged) {
+            blockers.push(`선행 PR Merge를 확인하지 못해 옮기지 않아요: ${pr.reason}${included ? ' (선행 변경은 대상에 들어 있지만 PR Merge 확인을 대신하지 않아요)' : ''}`);
+          } else {
+            warnings.push(`선행 PR Merge 확인 — ${pr.reason}.`);
+            warnings.push(included ? `변경 포함 확인 — ${included}.` : `선행 브랜치 변경 일부가 ${ontoName}에 그대로 있지 않아요 (병합 후 바뀌었을 수 있어요). 충돌이 날 수 있어요.`);
+          }
+        }
+        warnings.push(
+          `git rebase --onto ${ontoName} ${anchor.slice(0, 7)} ${pkg.branch}: Stack Anchor 이후 구현 Commit ${rewrite.length}개만 옮겨요${mode === 'target' ? `. 선행 브랜치 Commit은 옮기지 않아요` : ''}.`,
+        );
+        warnings.push(`실행 전에 현재 HEAD(${head.slice(0, 7)})를 백업 브랜치 wf-backup/${pkg.branch}/<시각>으로 남겨요 (로컬 전용, Push하지 않아요).`);
+        warnings.push(...(await this.skippedCommitWarnings(root, pkg, baseHash, ontoName, anchor)));
+      }
+      remoteHash = await revParse(root, `refs/remotes/${remote}/${pkg.branch}`);
+      if (remoteHash) {
+        const remoteOnly = await commitsIn(root, [`HEAD..${remoteHash}`]);
+        if (remoteOnly.length) {
+          blockers.push(
+            `원격 ${remote}/${pkg.branch}에 로컬에 없는 Commit ${remoteOnly.length}개가 있어요 (예: ${remoteOnly[0].subject} · ${remoteOnly[0].email}). 다른 사람의 변경을 덮어쓸 수 있어 Rebase하지 않아요.`,
+          );
+        } else {
+          warnings.push(
+            `이미 Push한 브랜치예요 (원격 ${remoteHash.slice(0, 7)}). Rebase 후에는 일반 Push가 안 되고, 혼자 쓰는 브랜치일 때만 [이력 덮어쓰기 Push]를 따로 승인할 수 있어요.`,
+          );
+        }
+      }
+    }
+    if (rewrite.length) warnings.push(`작업 브랜치 Commit ${rewrite.length}개의 해시가 바뀌어요. CT 완료 상태는 trailer로 다시 계산해요.`);
+    warnings.push('이 WP의 기존 검증 결과는 무효가 돼요. 다시 검증해야 해요.');
+    const sessions = pkg.tasks.filter((t) => this.store.getSession(root, wp, t.id)).length;
+    if (sessions) warnings.push(`진행 중이던 Claude 세션 ${sessions}개는 이어서 실행하지 않고, 다음 실행부터 새 세션을 써요 (기록·로그는 남겨요).`);
+
+    return {
+      wp,
+      mode,
+      branch: pkg.branch,
+      base: pkg.base,
+      baseRef: ontoName,
+      baseHash,
+      headHash: head,
+      behind,
+      rewrite,
+      remoteHash,
+      upstream: stacked?.anchor,
+      blockers,
+      warnings,
+    };
+  }
+
+  /**
+   * base에 같은 변경(patch-id)이 이미 있어 Rebase가 생략할 Commit 경고 (git cherry의 '-').
+   * 생략된 CT Commit은 작업 브랜치에서 사라지므로, base에 같은 WP·CT trailer Commit이 있을 때만 완료 상태가 유지된다.
+   */
+  private async skippedCommitWarnings(root: string, pkg: PackageDef, baseHash: string, baseName: string, from?: string): Promise<string[]> {
+    // from(Stack Anchor)이 있으면 그 이후 Commit만 옮기므로 그 범위만 본다.
+    const skipped = await patchEquivalent(root, baseHash, 'HEAD', from);
+    if (!skipped.size) return [];
+    const commits = await trailerCommits(root, [`${from ?? baseHash}..HEAD`]);
+    const baseDone = await baseTrailerDone(root, baseHash, pkg.id);
+    const out: string[] = [];
+    for (const c of commits.filter((x) => skipped.has(x.hash))) {
+      const head = `Commit ${c.hash.slice(0, 7)} ${c.subject}`;
+      if (!c.ct || c.wp !== pkg.id) {
+        out.push(`${head}: ${baseName}에 같은 변경이 이미 있어 Rebase 때 생략돼요.`);
+        continue;
+      }
+      const kept = commits.find((x) => x.ct === c.ct && x.wp === pkg.id && !skipped.has(x.hash));
+      const inBase = baseDone.get(c.ct);
+      out.push(
+        `${c.ct} ${head}: ${baseName}에 같은 변경이 이미 있어 Rebase 때 생략돼요. ` +
+          (kept
+            ? `${c.ct}의 다른 Commit(${kept.hash.slice(0, 7)})이 남아 완료 상태는 유지돼요.`
+            : inBase
+              ? `${baseName}의 ${c.ct} trailer Commit(${inBase.hash.slice(0, 7)})을 근거로 완료 상태는 유지되고 '이미 base에 포함됨'으로 표시돼요.`
+              : `${baseName}에는 ${c.ct} trailer Commit이 없어 Rebase 후 ${c.ct}는 '확인 필요'가 되고, ${c.ct}와 그 뒤 작업의 실행이 막혀요.`),
+      );
+    }
+    return out;
+  }
+
+  /** 사용자가 승인한 계획 그대로 Rebase한다. 계획 이후 HEAD나 base가 바뀌었으면 다시 확인하게 한다. */
+  async rebaseStart(wp: string, expected: { headHash: string; baseHash: string; upstream?: string }, mode: RebaseMode = 'base'): Promise<RebaseResult> {
+    const root = this.requireRoot();
+    this.requireIdle();
+    await this.requireNoGitOp(root);
+    this.reload();
+    this.requireNotMerged(root, wp);
+    if (mode !== 'base') return this.stackRebaseStart(wp, expected, mode);
+    const pkg = this.pkgOf(wp);
+    if (this.activeStack(root, wp)) throw new UserError('Stacked WP예요. [Update from Parent] 또는 [Rebase onto Target]을 쓰세요.');
+    const remote = this.wf!.project.remote;
+    const branch = await currentBranch(root);
+    if (branch !== pkg.branch) throw new UserError(`${pkg.branch} 브랜치에서만 실행할 수 있어요.`);
+    if (this.isProtectedBranch(branch, pkg)) throw new UserError(`${branch}는 보호 브랜치예요.`);
+    if ((await status(root)).length) throw new UserError('작업 트리나 인덱스에 변경이 있어요.');
+    const lostBlock = await this.prevRebaseLostBlocker(root);
+    if (lostBlock) throw new UserError(lostBlock);
+    const head = await headHash(root);
+    if (head !== expected.headHash) throw new UserError('확인한 이후 HEAD가 바뀌었어요. [최신 base 반영]을 다시 눌러 확인하세요.');
+    const base = await revParse(root, `refs/remotes/${remote}/${pkg.base}`);
+    if (!base || base !== expected.baseHash) throw new UserError('확인한 이후 base가 바뀌었어요. 다시 확인하세요.');
+    const remoteHash = await revParse(root, `refs/remotes/${remote}/${pkg.branch}`);
+    if (remoteHash && (await commitsIn(root, [`HEAD..${remoteHash}`])).length) {
+      throw new UserError('원격 작업 브랜치에 로컬에 없는 Commit이 있어요. Rebase하지 않아요.');
+    }
+
+    // Rebase 전 완료 CT와 근거 해시. Rebase 후 근거를 잃은 CT를 찾는 데 쓴다.
+    const doneBefore = Object.fromEntries([...(await deriveDone(root, pkg, this.wf!.project))].map(([ct, d]) => [ct, d.hash]));
+    this.store.setRebase(root, { wp, branch, origHead: head, onto: base, startedAt: new Date().toISOString(), remoteHash, doneBefore });
+    return this.gitTask('rebase', 'Rebase 중', { wp, detail: `${branch} ← ${remote}/${pkg.base}` }, async () => {
+      const r = await runRebase(root, ['--no-autostash', '--no-autosquash', base]);
+      return this.afterRebaseCommand(root, r);
+    });
+  }
+
+  /**
+   * Update from Parent / Rebase onto Target: git rebase --onto <onto> <Stack Anchor> <작업 브랜치>.
+   * 계획과 같은 조건을 다시 확인하고(Fetch 포함), 시작 전에 백업 브랜치를 만든다. 충돌은 자동 해결하지 않고 멈춘다.
+   */
+  private async stackRebaseStart(wp: string, expected: { headHash: string; baseHash: string; upstream?: string }, mode: 'parent' | 'target'): Promise<RebaseResult> {
+    const root = this.requireRoot();
+    const plan = await this.rebasePlan(wp, mode);
+    if (plan.blockers.length) throw new UserError(plan.blockers.join(' '));
+    if (plan.headHash !== expected.headHash || plan.baseHash !== expected.baseHash || plan.upstream !== expected.upstream) {
+      throw new UserError('확인한 이후 HEAD·기반 브랜치·Stack Anchor가 바뀌었어요. 다시 확인하세요.');
+    }
+    const pkg = this.pkgOf(wp);
+    const stack = this.activeStack(root, wp)!;
+    const { headHash: head, baseHash: onto } = plan;
+    const anchor = stack.anchor;
+    const base = backupBranchName(pkg.branch);
+    let backup = base;
+    for (let i = 2; await refExists(root, `refs/heads/${backup}`); i++) backup = `${base}-${i}`;
+    const br = await git(root, ['branch', backup, head]);
+    if (br.code !== 0) throw new UserError(`백업 브랜치를 만들지 못해 Rebase하지 않았어요: ${br.stderr.trim()}`);
+    const now = new Date().toISOString();
+    this.store.setStack(root, wp, { ...stack, backups: [...stack.backups, backup], updatedAt: now });
+
+    const doneBefore = Object.fromEntries([...(await deriveDone(root, pkg, this.wf!.project))].map(([ct, d]) => [ct, d.hash]));
+    this.store.setRebase(root, { wp, branch: pkg.branch, origHead: head, onto, startedAt: now, remoteHash: plan.remoteHash, doneBefore, mode, upstream: anchor, backup });
+    const label = mode === 'parent' ? 'Update from Parent' : 'Rebase onto Target';
+    return this.gitTask('rebase', `${label} 중`, { wp, detail: `${pkg.branch} → ${plan.baseRef}` }, async () =>
+      this.afterRebaseCommand(root, await runRebase(root, ['--no-autostash', '--no-autosquash', '--onto', onto, anchor, pkg.branch])),
+    );
+  }
+
+  /** 사용자가 외부 에디터에서 충돌을 해결·스테이징한 뒤 계속한다. 편집기를 띄우지 않는다. */
+  async rebaseContinue(): Promise<RebaseResult> {
+    const root = this.requireRoot();
+    this.requireIdle();
+    const op = await gitOpState(root);
+    if (op.kind !== 'rebase') throw new UserError(op.guide ?? '진행 중인 Rebase가 없어요.');
+    if (op.conflicts.length) throw new UserError(`아직 해결되지 않은 파일이 있어요: ${op.conflicts.join(', ')}. 해결한 뒤 git add로 스테이징하세요.`);
+    // 빈 Commit으로 멈춘 경우 --continue는 다시 실패하고, 앱은 --skip을 대신 실행하지 않는다.
+    if (op.emptyStop) throw new UserError(op.guide!);
+    return this.gitTask('rebase', 'Rebase 계속 중', { detail: op.branch }, async () => this.afterRebaseCommand(root, await runRebase(root, ['--continue'])));
+  }
+
+  async rebaseAbort(): Promise<RebaseResult> {
+    const root = this.requireRoot();
+    this.requireIdle();
+    const op = await gitOpState(root);
+    if (op.kind !== 'rebase') throw new UserError(op.guide ?? '진행 중인 Rebase가 없어요.');
+    const r = await this.gitTask('rebase', 'Rebase 취소 중', { detail: op.branch }, () => runRebase(root, ['--abort']));
+    if (r.code !== 0) throw new UserError(`Rebase를 취소하지 못했어요: ${(r.stderr || r.stdout).trim()}`);
+    const rec = this.store.getRebase(root);
+    if (rec && !rec.doneHead) this.store.setRebase(root, undefined);
+    return { status: 'aborted', message: `Rebase를 취소했어요. ${op.branch ?? ''} 브랜치가 Rebase 전 상태(${op.origHead?.slice(0, 7) ?? ''})로 돌아갔어요.` };
+  }
+
+  private async afterRebaseCommand(root: string, r: { code: number; stdout: string; stderr: string }): Promise<RebaseResult> {
+    const op = await gitOpState(root);
+    if (op.kind === 'rebase') {
+      return {
+        status: 'conflict',
+        state: op,
+        message: op.conflicts.length
+          ? `충돌이 났어요: ${op.conflicts.join(', ')}. 외부 에디터에서 해결하고 git add로 스테이징한 뒤 [계속]을 누르세요.`
+          : op.emptyStop
+            ? op.guide!
+            : `Rebase가 멈췄어요. ${(r.stderr || r.stdout).trim().split('\n').slice(-2).join(' ')}`,
+      };
+    }
+    if (r.code !== 0) {
+      const rec = this.store.getRebase(root);
+      if (rec && !rec.doneHead && (await headHash(root)) === rec.origHead) this.store.setRebase(root, undefined);
+      throw new UserError(`Rebase에 실패했어요: ${(r.stderr || r.stdout).trim()}`);
+    }
+    return this.finishRebase(root);
+  }
+
+  /** Rebase 성공 후 정리: 검증 무효화, 세션 보관. CT 상태는 snapshot이 trailer로 다시 계산한다. */
+  private async finishRebase(root: string): Promise<RebaseResult> {
+    const rec = this.store.getRebase(root);
+    const branch = await currentBranch(root);
+    const head = await headHash(root);
+    const origHead = rec?.origHead ?? (await revParse(root, 'ORIG_HEAD')) ?? '';
+    const wp = rec?.wp ?? (this.wf ?? this.reload()).packages.find((p) => p.branch === branch)?.id;
+    let archived = 0;
+    let cleared = 0;
+    if (wp) {
+      archived = this.store.archiveSessions(root, wp, `rebase ${origHead.slice(0, 7)} → ${head.slice(0, 7)}`);
+      cleared = this.store.clearVerify(root, wp);
+      // 에디터에서 한 확인도 검증 결과처럼 Rebase 후 다시 확인한다.
+      this.store.clearGuides(root, wp);
+    }
+    const onto = rec?.onto ?? '';
+    const rewritten = onto ? (await commitsIn(root, [`${onto}..HEAD`])).length : 0;
+    const now = new Date().toISOString();
+    if (rec) this.store.setRebase(root, { ...rec, doneHead: head, doneAt: now });
+    // Stacked: Update from Parent면 Stack Anchor를 새 선행 브랜치 해시로, Rebase onto Target이면 Stacked 종료로 기록한다.
+    let stackNote = '';
+    const st = rec && (rec.mode === 'parent' || rec.mode === 'target') ? this.store.getStack(root, rec.wp) : undefined;
+    if (rec && st && !st.completed) {
+      if (rec.mode === 'parent') {
+        this.store.setStack(root, rec.wp, { ...st, anchor: rec.onto, updatedAt: now });
+        stackNote = ` 선행 브랜치 갱신을 반영했어요 (Stack Anchor ${rec.upstream?.slice(0, 7)} → ${rec.onto.slice(0, 7)}).`;
+      } else {
+        this.store.setStack(root, rec.wp, { ...st, updatedAt: now, completed: { at: now, head, onto: rec.onto } });
+        stackNote = ` 구현 Commit만 ${st.target} 위로 옮겨 Stacked 상태를 마쳤어요.`;
+      }
+      if (rec.backup) stackNote += ` 백업 브랜치: ${rec.backup}.`;
+    }
+    return {
+      status: 'done',
+      from: origHead,
+      to: head,
+      rewritten,
+      archivedSessions: archived,
+      clearedVerify: cleared,
+      backup: rec?.backup,
+      message: `Rebase를 마쳤어요 (${origHead.slice(0, 7)} → ${head.slice(0, 7)}, Commit ${rewritten}개).${stackNote} 검증 결과 ${cleared}건을 무효화했어요${archived ? `, 진행 중 세션 ${archived}개는 보관했어요` : ''}. Push는 하지 않았어요.`,
+    };
+  }
+
+  /** 앱이 꺼져 있는 동안 끝나거나 취소된 Rebase를 실제 Git 상태로 정리한다. */
+  private async reconcileRebase(root: string, op: GitOpState) {
+    const rec = this.store.getRebase(root);
+    if (!rec || rec.doneHead || op.kind === 'rebase') return;
+    const [branch, head] = await Promise.all([currentBranch(root), headHash(root)]);
+    if (branch === rec.branch && head !== rec.origHead && (await isAncestor(root, rec.onto, head))) await this.finishRebase(root);
+    else this.store.setRebase(root, undefined);
+  }
+
+  /** Push 방식 판단: 일반 Push인지, Rebase로 이력이 바뀌어 덮어쓰기가 필요한지, 막아야 하는지. */
+  async pushPlan(wp: string): Promise<PushPlan> {
+    const root = this.requireRoot();
+    this.reload();
+    const pkg = this.pkgOf(wp);
+    const remote = this.wf!.project.remote;
+    const branch = pkg.branch;
+    const localHash = (await revParse(root, `refs/heads/${branch}`)) ?? '';
+    const base = { branch, remote, localHash, replaced: [] as PushPlan['replaced'], reasons: [] as string[] };
+    // 원격의 실제 해시를 확인한다 (로컬 추적 ref는 오래됐을 수 있다).
+    const ls = await git(root, ['ls-remote', '--heads', remote, branch], { GIT_TERMINAL_PROMPT: '0' });
+    if (ls.code !== 0) {
+      const lines = ls.stderr.trim().split(/\r?\n/);
+      const why = lines.find((l) => /fatal|error/i.test(l)) ?? lines[0] ?? '';
+      return { ...base, mode: 'blocked', reasons: [`원격 상태를 확인하지 못했어요 (네트워크·권한·원격 주소 확인): ${why}`] };
+    }
+    const remoteHash = ls.stdout.trim().split(/\s+/)[0] || undefined;
+    if (!remoteHash) return { ...base, mode: 'normal' };
+    await git(root, ['fetch', remote, `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`], { GIT_TERMINAL_PROMPT: '0' });
+    if (remoteHash === localHash) return { ...base, remoteHash, mode: 'nothing' };
+    if (await isAncestor(root, remoteHash, localHash)) return { ...base, remoteHash, mode: 'normal' };
+
+    const replaced = await commitsIn(root, [`${localHash}..${remoteHash}`]);
+    const equivalent = await patchEquivalent(root, localHash, remoteHash);
+    const rec = this.store.getRebase(root);
+    const origHead = rec?.branch === branch && rec.doneHead ? rec.origHead : undefined;
+    const email = (await git(root, ['config', 'user.email'])).stdout.trim().toLowerCase();
+    const reasons: string[] = [];
+    for (const c of replaced) {
+      const mine = c.email.toLowerCase() === email;
+      const inOurHistory = equivalent.has(c.hash) || (origHead ? await isAncestor(root, c.hash, origHead) : false);
+      if (!mine || !inOurHistory) {
+        reasons.push(`원격 Commit ${c.hash.slice(0, 7)} "${c.subject}" (${c.email})은 ${!mine ? '다른 사람이 만들었어요' : '로컬 이력에 없어요'}.`);
+      }
+    }
+    if (reasons.length) {
+      return {
+        ...base,
+        remoteHash,
+        replaced,
+        mode: 'blocked',
+        reasons: ['공유 중이거나 다른 곳에서 바뀐 브랜치로 보여 이력 덮어쓰기를 지원하지 않아요. 받아와 합친 뒤 Push하세요.', ...reasons],
+      };
+    }
+    return { ...base, remoteHash, replaced, mode: 'rewrite' };
+  }
+
+  /** Rebase로 바뀐 이력을 확인한 원격 해시에 대해서만 덮어쓴다 (--force-with-lease=<브랜치>:<해시>). */
+  async pushRewrite(wp: string, expectedRemoteHash: string, confirmPersonal: boolean): Promise<{ output: string }> {
+    const root = this.requireRoot();
+    // 작성자·이력 검사는 최소 조건일 뿐 단독 소유를 증명하지 못한다. 사람의 확인을 따로 받는다.
+    if (!confirmPersonal) {
+      throw new UserError('다른 팀원이 사용하거나 기반으로 작업하지 않는 개인 작업 브랜치인지 직접 확인해야 이력을 덮어쓸 수 있어요.');
+    }
+    this.requireIdle();
+    await this.requireNoGitOp(root);
+    this.reload();
+    const pkg = this.pkgOf(wp);
+    if ((await currentBranch(root)) !== pkg.branch) throw new UserError(`${pkg.branch} 브랜치에서만 Push할 수 있어요.`);
+    const plan = await this.pushPlan(wp);
+    if (plan.mode !== 'rewrite') throw new UserError(plan.mode === 'blocked' ? plan.reasons.join(' ') : '이력 덮어쓰기 Push가 필요한 상태가 아니에요.');
+    if (plan.remoteHash !== expectedRemoteHash) {
+      throw new UserError(`확인한 이후 원격이 바뀌었어요 (${expectedRemoteHash.slice(0, 7)} → ${plan.remoteHash?.slice(0, 7)}). 다시 확인하세요.`);
+    }
+    return this.pushLease(root, plan.remote, pkg.branch, expectedRemoteHash);
+  }
+
+  /** force-with-lease 실행부. 확인 이후 원격이 바뀌었으면 Git이 거부하고 그대로 실패 처리한다. */
+  async pushLease(root: string, remote: string, branch: string, expectedRemoteHash: string): Promise<{ output: string }> {
+    const r = await this.gitTask('push', '이력 덮어쓰기 Push 중', { detail: `${remote}/${branch}` }, () => pushWithLease(root, remote, branch, expectedRemoteHash));
+    if (r.code !== 0) {
+      const stale = /stale info|rejected|fetch first/i.test(r.stderr);
+      throw new UserError(
+        stale
+          ? `확인 이후 원격이 바뀌어 Git이 Push를 거부했어요. 아무것도 덮어쓰지 않았어요. 다시 확인하세요.\n${r.stderr.trim()}`
+          : `이력 덮어쓰기 Push에 실패했어요.\n${r.stderr.trim()}`,
+      );
     }
     return { output: (r.stderr + r.stdout).trim() };
   }
@@ -648,10 +1568,19 @@ export class WorkflowService extends EventEmitter {
     const pkg = this.pkgOf(wp);
     const blockers: string[] = [];
     const branch = await currentBranch(root);
-    if (branch !== pkg.branch) blockers.push(`${pkg.branch} 브랜치가 아니에요.`);
+    const mergedWhy = this.mergedReason(root, wp);
+    if (mergedWhy) blockers.push(mergedWhy);
+    else if (branch !== pkg.branch) blockers.push(`${pkg.branch} 브랜치가 아니에요.`);
+    const stack = this.activeStack(root, wp);
+    if (stack) blockers.push(`Stacked 상태예요 (임시 기반 ${stack.parent}). 선행 PR이 병합되면 [Rebase onto Target]으로 ${pkg.base} 위로 옮긴 뒤 PR을 만드세요.`);
     const done = await deriveDone(root, pkg, this.wf!.project);
     const left = pkg.tasks.filter((t) => !done.has(t.id));
     if (left.length) blockers.push(`완료되지 않은 작업: ${left.map((t) => t.id).join(', ')}`);
+    if (this.wf!.errors.length) blockers.push(`.workflow 파일 오류를 먼저 고치세요. ${this.wf!.errors[0]}`);
+    // 에디터에서 할 일: 확인할 시점이 된 안내를 모두 확인해야 PR을 만든다 (Merge된 WP는 제외).
+    for (const st of (await this.guideView(root, pkg, done, !!mergedWhy)) ?? []) {
+      if (st.due && !st.complete && !mergedWhy) blockers.push(guideBlockText(st, 'PR을 만들 수 있어요'));
+    }
     const entries = await status(root);
     if (entries.length) blockers.push('미커밋 변경이 있어요.');
     const verify = await this.verifyView(wp, PACKAGE_SCOPE);
@@ -659,6 +1588,7 @@ export class WorkflowService extends EventEmitter {
     const rv = await this.remoteView(root, pkg.branch);
     if (!rv.hasRemote) blockers.push(`원격 ${rv.remote}이 설정되지 않았어요.`);
     else if (!rv.remoteBranch || rv.ahead > 0) blockers.push('Push하지 않은 Commit이 있어요.');
+    else if (rv.rewriteNeeded) blockers.push('Rebase로 이력이 바뀌었어요. 이력 덮어쓰기 Push가 필요해요.');
     else if (rv.behind > 0) blockers.push('원격에 로컬에 없는 Commit이 있어요.');
 
     let existing = null;
@@ -697,6 +1627,19 @@ export class WorkflowService extends EventEmitter {
     }
     lines.push('', `${TRAILER_PACKAGE}: ${pkg.id}`);
 
+    // PR 제목: 대상 저장소 규칙(project.yaml pr_title)에 맞춘 WP 전체 요약 초안. 규칙이 없거나 값이 모자라면 정하지 않고 안내한다.
+    const rule = this.wf!.project.prTitle;
+    const sug = suggestPrTitle(pkg.title, rule, pkg.prType, pkg.prScope);
+    let titleNote: string | undefined;
+    let titleHints: string[] = [];
+    if (!rule) {
+      titleHints = await prTitleHints(root, `${rv.remote}/${pkg.base}`);
+      titleNote =
+        '이 저장소의 PR 제목 규칙이 .workflow/project.yaml(pr_title)에 정해져 있지 않아 형식을 정하지 않았어요. 저장소 규칙을 확인해 제목을 직접 맞추거나 pr_title을 설정하세요.';
+    } else if (sug.missing === 'type') {
+      titleNote = `이 저장소는 Conventional Commits 제목(type(scope): 요약)을 써요. ${pkg.id}의 type이 정해지지 않아(package.yaml pr_type) 임의로 정하지 않았어요. 제목을 직접 고치거나 pr_type을 정하세요.`;
+    }
+
     return {
       ready: blockers.length === 0,
       blockers,
@@ -704,7 +1647,10 @@ export class WorkflowService extends EventEmitter {
       existing,
       ghError,
       repo: repo ?? undefined,
-      title: pkg.title,
+      title: sug.title,
+      titleRule: rule,
+      titleNote,
+      titleHints,
       body: lines.join('\n'),
       base: pkg.base,
       branch: pkg.branch,
@@ -714,24 +1660,232 @@ export class WorkflowService extends EventEmitter {
   async createPr(wp: string, req: PrRequest): Promise<{ url: string }> {
     const root = this.requireRoot();
     this.requireIdle();
+    await this.requireNoGitOp(root);
     const view = await this.prView(wp);
     if (!view.ready) throw new UserError(view.blockers.join(' '));
     const manual = view.verify.items.filter((i) => i.kind === 'manual').map((i) => i.name);
     const unchecked = manual.filter((m) => !req.manualChecked.includes(m));
     if (unchecked.length) throw new UserError(`사람이 확인할 항목을 체크하세요: ${unchecked.join(', ')}`);
+    // PR 생성 직전에 최종 제목을 대상 저장소 규칙으로 다시 검사한다.
     if (!req.title.trim()) throw new UserError('PR 제목을 입력하세요.');
+    const tc = checkPrTitle(req.title, view.titleRule);
+    if (!tc.ok) throw new UserError(`PR 제목이 이 저장소 규칙에 맞지 않아요. ${tc.reason} 제목을 고친 뒤 다시 시도하세요.`);
 
     const bodyFile = path.join(os.tmpdir(), `wf-pr-${crypto.randomUUID()}.md`);
     fs.writeFileSync(bodyFile, req.body, 'utf8');
     try {
       const args = ['pr', 'create', '--repo', view.repo!, '--base', view.base, '--head', view.branch, '--title', req.title.trim(), '--body-file', bodyFile];
       if (req.draft) args.push('--draft');
-      const r = await gh(resolveGh()!, root, args);
+      const r = await this.gitTask('pr', 'PR 생성 중', { wp, target: PACKAGE_SCOPE }, () => gh(resolveGh()!, root, args));
       if (r.code !== 0) throw new UserError(`PR을 만들지 못했어요: ${r.stderr.trim() || r.stdout.trim()}`);
       const url = r.stdout.trim().split(/\r?\n/).pop() ?? '';
+      // 앱이 만든 PR은 번호로 바로 이 WP에 연결한다 (이후 상태는 이 번호로만 조회).
+      const num = Number(url.match(/\/pull\/(\d+)/)?.[1]);
+      if (num) {
+        const pkg = this.pkgOf(wp);
+        this.store.setPrLink(root, wp, {
+          wp,
+          title: pkg.title,
+          branch: pkg.branch,
+          base: pkg.base,
+          state: req.draft ? 'draft' : 'open',
+          repo: view.repo,
+          number: num,
+          url,
+          prTitle: req.title.trim(),
+          linkedBy: 'created',
+          checkedAt: new Date().toISOString(),
+        });
+      }
       return { url };
     } finally {
       fs.rmSync(bodyFile, { force: true });
     }
+  }
+
+  // ───────────────────────── Unreal Editor에서 할 일 (editor-guide.yaml, 앱 전용) ─────────────────────────
+
+  private digestCache = new Map<string, string>();
+
+  /** Commit이 바꾼 내용의 요약 해시. 줄 번호·해시가 달라도(Rebase) 같은 변경이면 같다. */
+  private async changeDigest(root: string, hash: string): Promise<string> {
+    const hit = this.digestCache.get(hash);
+    if (hit) return hit;
+    const r = await git(root, ['show', '--format=', '--no-color', '--no-ext-diff', hash]);
+    const body = r.stdout
+      .split(/\r?\n/)
+      .filter((l) => !l.startsWith('@@') && !l.startsWith('index '))
+      .join('\n');
+    const d = crypto.createHash('sha1').update(body).digest('hex');
+    this.digestCache.set(hash, d);
+    return d;
+  }
+
+  /**
+   * step 확인의 근거(basis): 그 시점까지의 CT 완료 Commit 내용. after: CT-X면 CT-001…CT-X, before: PR이면 모든 CT.
+   * 이후 CT, wf: 계획 Commit, 커밋하지 않은 에디터 변경, Push, 화면 상태는 근거에 들어가지 않는다.
+   */
+  private async guideBasis(root: string, pkg: PackageDef, done: Map<string, DoneInfo>, upto: number): Promise<string> {
+    const parts: string[] = [];
+    for (const t of pkg.tasks.slice(0, upto + 1)) {
+      const d = done.get(t.id);
+      parts.push(`${t.id}:${d ? await this.changeDigest(root, d.hash) : '-'}`);
+    }
+    return crypto.createHash('sha1').update(parts.join('|')).digest('hex');
+  }
+
+  /** WP의 "에디터에서 할 일" 상태. 실제 CT 완료(trailer)와 저장된 확인 기록으로 매번 계산한다. */
+  private async guideView(root: string, pkg: PackageDef, done: Map<string, DoneInfo>, merged: boolean): Promise<GuideStepView[] | undefined> {
+    if (!pkg.editorGuide) return undefined;
+    const allDone = pkg.tasks.length > 0 && pkg.tasks.every((t) => done.has(t.id));
+    const out: GuideStepView[] = [];
+    for (const step of pkg.editorGuide) {
+      const idx = step.after ? pkg.tasks.findIndex((t) => t.id === step.after) : pkg.tasks.length - 1;
+      const due = step.after ? done.has(step.after) : allDone;
+      const rec = this.store.getGuide(root, pkg.id, step.id);
+      let checked: number[] = [];
+      let stale: string | undefined;
+      if (rec && due) {
+        const basis = await this.guideBasis(root, pkg, done, idx);
+        if (rec.stepHash !== step.hash) stale = '안내 내용이 바뀌어 다시 확인해야 해요.';
+        else if (rec.basis !== basis) stale = `관련 작업(${!step.after ? '모든 CT' : idx === 0 ? step.after : `${pkg.tasks[0].id}…${step.after}`})의 커밋 내용이 바뀌어 다시 확인해야 해요.`;
+        else checked = rec.checked;
+      }
+      const complete = due && step.items.every((_, i) => checked.includes(i));
+      const later = step.after ? pkg.tasks.slice(idx + 1).map((t) => t.id) : [];
+      out.push({
+        id: step.id,
+        title: step.title,
+        after: step.after,
+        beforePr: step.beforePr,
+        items: step.items.map((it, i) => ({ ...it, checked: checked.includes(i) })),
+        due,
+        complete,
+        stale,
+        blocks: merged || !due || complete ? undefined : later.length ? `${later.join(', ')} 실행과 PR 생성` : 'PR 생성',
+      });
+    }
+    return out;
+  }
+
+  /** 확인이 끝나지 않은 after: CT-X 안내가 있으면 X 뒤의 CT 실행·수정·Commit을 막는다 (X 자신의 Commit·Push는 막지 않음). */
+  private requireGuideClear(pkg: PackageDef, ct: string, guide: GuideStepView[] | undefined) {
+    if (!guide) return;
+    const idx = pkg.tasks.findIndex((t) => t.id === ct);
+    for (const st of guide) {
+      if (!st.after || !st.due || st.complete) continue;
+      const afterIdx = pkg.tasks.findIndex((t) => t.id === st.after);
+      if (idx > afterIdx) throw new UserError(guideBlockText(st, `${ct}를 진행할 수 있어요`));
+    }
+  }
+
+  /** "에디터에서 할 일" 항목 확인 체크. 사람의 확인 기록일 뿐 빌드·검증·Commit·Push를 대신하거나 통과 처리하지 않는다. */
+  async checkGuide(wp: string, stepId: string, index: number, checked: boolean): Promise<void> {
+    const root = this.requireRoot();
+    this.reload();
+    const pkg = this.pkgOf(wp);
+    const step = pkg.editorGuide?.find((s) => s.id === stepId);
+    if (!step) throw new UserError(`${wp}에 에디터 안내 ${stepId}가 없어요.`);
+    if (!Number.isInteger(index) || index < 0 || index >= step.items.length) throw new UserError('없는 확인 항목이에요.');
+    this.requireNotMerged(root, wp);
+    const done = await deriveDone(root, pkg, this.wf!.project);
+    const view = (await this.guideView(root, pkg, done, false))!.find((s) => s.id === stepId)!;
+    if (!view.due) throw new UserError(`아직 확인할 시점이 아니에요 (${step.after ? `${step.after} 커밋 완료 후` : '모든 CT 커밋 완료 후 PR 전'}).`);
+    const idx = step.after ? pkg.tasks.findIndex((t) => t.id === step.after) : pkg.tasks.length - 1;
+    const basis = await this.guideBasis(root, pkg, done, idx);
+    const prev = this.store.getGuide(root, wp, stepId);
+    const valid = prev && prev.stepHash === step.hash && prev.basis === basis ? prev.checked : [];
+    const next = checked ? Array.from(new Set([...valid, index])).sort((a, b) => a - b) : valid.filter((i) => i !== index);
+    this.store.setGuide(root, wp, stepId, { stepHash: step.hash, basis, checked: next, at: new Date().toISOString() });
+  }
+
+  // ───────────────────────── WP 완료 (PR Merge 확인) ─────────────────────────
+
+  private prCheck?: Promise<{ checked: number; errors: number }>;
+
+  /**
+   * 연결된 PR 상태를 gh로 다시 확인한다. 동시에 여러 번 불려도 한 번만 조회한다.
+   * 실패하면 이전 확인 기록은 그대로 두고 오류와 시각만 남긴다 (완료로 추정하지 않는다).
+   */
+  checkPrs(): Promise<{ checked: number; errors: number }> {
+    this.prCheck ??= this.doCheckPrs().finally(() => {
+      this.prCheck = undefined;
+    });
+    return this.prCheck;
+  }
+
+  /** 조회하는 동안 PR 생성 등으로 연결이 바뀌었으면 오래된 결과로 덮어쓰지 않는다. */
+  private linkChanged(root: string, rec: PrLinkRecord): boolean {
+    const latest = this.store.prLinks(root)[rec.wp];
+    return !!latest && latest.number !== rec.number;
+  }
+
+  private async doCheckPrs(): Promise<{ checked: number; errors: number }> {
+    const root = this.requireRoot();
+    const wf = this.wf ?? this.reload();
+    const remote = wf.project.remote;
+    const exe = resolveGh();
+    const url = await git(root, ['remote', 'get-url', remote]);
+    const repo = process.env.WF_GH_REPO ?? (url.code === 0 ? githubRepoFromUrl(url.stdout) : null);
+    const recs = this.store.prLinks(root);
+    // 확인 대상: 연결 기록이 있는 WP(Merge 확인된 것 제외 — Merge는 되돌릴 수 없다)와,
+    // 현재 계획의 WP 중 작업 브랜치가 로컬·원격에 있어 PR이 있을 수 있는 WP.
+    const targets = new Map<string, PrLinkRecord>();
+    for (const r of Object.values(recs)) if (r.state !== 'merged') targets.set(r.wp, r);
+    for (const p of wf.packages) {
+      const r = recs[p.id];
+      if (r?.state === 'merged') continue;
+      const hasBranch = (await refExists(root, `refs/heads/${p.branch}`)) || (await refExists(root, `refs/remotes/${remote}/${p.branch}`));
+      if (!r && !hasBranch) continue;
+      // 계획이 있으면 요약을 최신 계획으로 갱신한다.
+      targets.set(p.id, { ...(r ?? { wp: p.id, state: 'none' as const }), title: p.title, branch: p.branch, base: p.base });
+    }
+    let checked = 0;
+    let errors = 0;
+    // Stacked WP의 선행 PR (아직 MERGED로 확인되지 않은 것만)
+    for (const p of wf.packages) {
+      const st = this.activeStack(root, p.id);
+      if (!st || parentPrConfirmed(st)) continue;
+      if ((!exe || !repo) && !st.parentPr) continue;
+      if ((await this.checkParentPr(root, p.id)).failed) errors++;
+      else checked++;
+    }
+    for (const rec of targets.values()) {
+      // gh가 없거나 GitHub 저장소가 아니면, 연결한 적 없는 WP에 "확인 불가"를 새로 만들지 않는다 (연결 기록이 있으면 실패로 남긴다).
+      if ((!exe || !repo) && !recs[rec.wp]) continue;
+      const at = new Date().toISOString();
+      try {
+        if (!exe) throw new Error('GitHub CLI(gh)를 찾지 못했어요. 설치 후 gh auth login을 실행하세요.');
+        if (!repo) throw new Error(`원격 ${remote}이 GitHub 저장소가 아니에요.`);
+        let next: PrLinkRecord;
+        if (rec.number) {
+          const d = await viewPr(exe, root, rec.repo ?? repo, rec.number);
+          if (d.headRefName !== rec.branch) throw new Error(`연결된 PR #${rec.number}의 브랜치(${d.headRefName})가 ${rec.branch}와 달라요. 자동으로 판정하지 않았어요.`);
+          next = withDetail(rec, rec.repo ?? repo, d, at);
+        } else {
+          const pick = pickLinked(await listPrsForHead(exe, root, repo, rec.branch), rec.wp, rec.branch, rec.base);
+          if (pick.link) next = { ...withDetail(rec, repo, pick.link, at), linkedBy: 'search' };
+          else if (pick.ambiguous) {
+            next = {
+              ...rec,
+              state: 'ambiguous',
+              checkedAt: at,
+              error: undefined,
+              errorAt: undefined,
+              candidates: pick.ambiguous.map((c) => ({ number: c.number, url: c.url, state: c.state })),
+              note: pick.reason,
+            };
+          } else next = { ...rec, state: 'none', checkedAt: at, error: undefined, errorAt: undefined, candidates: undefined, note: undefined };
+        }
+        if (this.linkChanged(root, rec)) continue;
+        this.store.setPrLink(root, rec.wp, next);
+        checked++;
+      } catch (e) {
+        errors++;
+        if (this.linkChanged(root, rec)) continue;
+        this.store.setPrLink(root, rec.wp, { ...rec, error: (e as Error).message.split('\n')[0], errorAt: at });
+      }
+    }
+    return { checked, errors };
   }
 }

@@ -88,6 +88,8 @@ function openConsole(title: string, lines: string[]) {
 
 /** 환경 점검 항목의 해결 동작을 실행한다. */
 export async function runFix(action: FixAction, tools: { claudeExe?: string; ghExe?: string }): Promise<FixResult> {
+  // 자동 테스트에서는 실제 사용자 인증(Claude·gh 로그인)을 건드리지 않는다.
+  if (process.env.WF_TEST === '1' && action.kind === 'login') return { ok: false, message: '테스트 모드에서는 로그인 창을 열지 않아요.' };
   switch (action.kind) {
     case 'winget': {
       const id = WINGET_PACKAGES[action.tool];

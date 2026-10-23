@@ -5,17 +5,44 @@ import path from 'node:path';
 import readline from 'node:readline';
 import type { Denial, PathCategory, RunEvent, RunOutcome } from '../shared/types.js';
 import { normalizePath } from './guard.js';
+import { personalClaudeExe } from './personal.js';
 
 /** Claude가 쓸 수 있는 내장 도구. 셸·웹 도구는 아예 노출하지 않는다. */
 export const CLAUDE_TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write'];
+
+/**
+ * 자동 테스트(WF_TEST=1)에서는 실제(유료) Claude를 쓰지 않는다. 대체 Claude(.js, scripts/fake-claude.js)만 허용하고,
+ * 설정이 빠졌다고 실제 Claude로 넘어가지 않고 바로 실패한다. 유료 실환경 테스트는 WF_ALLOW_REAL_CLAUDE=1로만 허용한다.
+ */
+export function assertClaudeAllowed(exe: string | undefined) {
+  if (process.env.WF_TEST !== '1' || process.env.WF_ALLOW_REAL_CLAUDE === '1') return;
+  if (exe && exe.toLowerCase().endsWith('.js')) return;
+  throw new Error(
+    `테스트 모드(WF_TEST=1)에서 실제 Claude 실행을 막았어요${exe ? `: ${exe}` : ''}. WF_CLAUDE_EXE에 scripts/fake-claude.js를 지정하세요 (유료 실환경 테스트는 WF_ALLOW_REAL_CLAUDE=1로 따로 허용).`,
+  );
+}
+
+/**
+ * Claude 실행 명령 구성. 테스트용 대체 Claude(.js)는 Windows에서 직접 spawn할 수 없으므로(EFTYPE)
+ * 현재 실행 중인 Node/Electron을 Node 모드로 띄워 실행한다. 그 외 실행 파일은 그대로 쓴다.
+ */
+export function claudeCommand(exe: string, args: string[]): { file: string; args: string[]; env: NodeJS.ProcessEnv } {
+  if (exe.toLowerCase().endsWith('.js')) return { file: process.execPath, args: [exe, ...args], env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } };
+  return { file: exe, args, env: process.env };
+}
 
 /** npm의 claude.cmd shim 대신 실제 실행 파일을 찾는다 (shell 없이 spawn하기 위해). */
 export function resolveClaudeExe(): string {
   const override = process.env.WF_CLAUDE_EXE;
   if (override) {
     if (!fs.existsSync(override)) throw new Error(`WF_CLAUDE_EXE 경로가 없어요: ${override}`);
+    assertClaudeAllowed(override);
     return override;
   }
+  // 테스트 모드에서는 개인 지정 경로·자동 탐지로 실제 Claude를 찾지 않는다.
+  assertClaudeAllowed(undefined);
+  const personal = personalClaudeExe();
+  if (personal) return personal;
   const dirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
   // 공식 설치 프로그램(native)은 %USERPROFILE%\.local\bin, winget은 WinGet\Links에 둔다. PATH에 없을 때를 대비한다.
   if (process.env.USERPROFILE) dirs.push(path.join(process.env.USERPROFILE, '.local', 'bin'));
@@ -124,7 +151,16 @@ export class ClaudeRun extends EventEmitter {
 
     this.emitEvent({ type: 'started', sessionId: this.o.sessionId, resume: this.o.resume, prompt: this.o.prompt });
     try {
-      this.child = spawn(this.o.exe, args, { cwd: this.o.cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      // 실행 직전에도 한 번 더 확인한다 (테스트 모드에서 실제 Claude로 넘어가지 않도록).
+      assertClaudeAllowed(this.o.exe);
+      // WF_CLAUDE_EXE가 .js면 Node로 실행한다 (테스트용 대체 Claude, gh와 같은 방식).
+      const cmd = claudeCommand(this.o.exe, args);
+      this.child = spawn(cmd.file, cmd.args, {
+        cwd: this.o.cwd,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: cmd.env,
+      });
     } catch (e) {
       this.finish(null, `Claude를 실행하지 못했어요: ${(e as Error).message}`);
       return;

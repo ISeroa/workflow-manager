@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { CheckResult, RunOutcome } from '../shared/types.js';
+import { FONT_LIMITS, type CheckResult, type RunOutcome, type SectionId, type ThemeChoice, type ViewState, type WpPrState } from '../shared/types.js';
+import { repoKey, setPersonalPaths } from './personal.js';
 
 /** CT 하나의 로컬 실행 기록. Commit하면 지운다. */
 export interface SessionRecord {
@@ -13,6 +14,14 @@ export interface SessionRecord {
   extraAllow?: string[];
 }
 
+/** 더 이상 이어서 실행하지 않는 세션 (예: Rebase로 HEAD가 바뀜). 기록과 로그는 남긴다. */
+export interface ArchivedSession extends SessionRecord {
+  wp: string;
+  ct: string;
+  archivedAt: string;
+  reason: string;
+}
+
 /** 검증 결과. 작업 트리 지문이 같을 때만 유효하다. */
 export interface VerifyRecord {
   fingerprint: string;
@@ -21,36 +30,254 @@ export interface VerifyRecord {
   logFile: string;
 }
 
+/** 앱이 시작한 Rebase. 실제 진행 여부는 항상 Git 상태로 다시 판단한다. */
+export interface RebaseRecord {
+  wp: string;
+  branch: string;
+  origHead: string;
+  onto: string;
+  startedAt: string;
+  /** 시작 시점 원격 작업 브랜치 해시 (없으면 미Push 브랜치) */
+  remoteHash?: string;
+  /**
+   * 시작 시점에 완료였던 CT와 근거 trailer Commit 해시. Rebase 후 branch·base 어디에서도 근거를 찾지 못한 CT를
+   * 앱을 다시 켜도 '확인 필요'로 막기 위해 남긴다. 완료 여부 자체는 항상 trailer로 다시 계산한다.
+   */
+  doneBefore?: Record<string, string>;
+  /** base: 최신 base 반영, parent: 선행 브랜치 갱신 반영(Update from Parent), target: 최종 대상으로 이동(Rebase onto Target) */
+  mode?: 'base' | 'parent' | 'target';
+  /** parent/target일 때 git rebase --onto의 upstream (Stack Anchor) */
+  upstream?: string;
+  /** 시작 전에 만든 백업 브랜치 */
+  backup?: string;
+  /** 끝났으면 새 HEAD와 시각. 이후 이력 덮어쓰기 Push 판단에 쓴다. */
+  doneHead?: string;
+  doneAt?: string;
+}
+
+/**
+ * 선행 PR 브랜치(임시 기반) 위에서 시작한 WP. 최종 대상은 package.yaml의 base다.
+ * 상태(대기·선행 갱신·Rebase 가능·충돌)는 저장하지 않고 항상 Git으로 다시 계산한다.
+ */
+export interface StackRecord {
+  wp: string;
+  /** 구현(작업) 브랜치 */
+  branch: string;
+  /** 최종 대상 브랜치 이름 (예: master) */
+  target: string;
+  /** 임시 기반(선행) 브랜치 이름 */
+  parent: string;
+  /** 구현 Commit이 시작되는 기준 Commit. 이 Commit 이후만 구현 Commit으로 본다. */
+  anchor: string;
+  createdAt: string;
+  updatedAt: string;
+  /** Update from Parent·Rebase onto Target 전에 만든 백업 브랜치 (최신이 마지막) */
+  backups: string[];
+  /** Rebase onto Target을 마쳤으면 그 시각과 새 HEAD. 이후로는 Stacked가 아니다. */
+  completed?: { at: string; head: string; onto: string };
+  /**
+   * 선행 브랜치에 연결된 GitHub PR (선행 브랜치 → 최종 대상). 번호를 저장해 두고 이후에는 번호로만 조회한다.
+   * Rebase onto Target은 이 PR이 실제 MERGED일 때만 허용한다 (트리 일치만으로는 허용하지 않음).
+   */
+  parentPr?: ParentPrRecord;
+}
+
+export interface ParentPrRecord {
+  repo: string;
+  number?: number;
+  url?: string;
+  state?: 'OPEN' | 'CLOSED' | 'MERGED';
+  isDraft?: boolean;
+  head?: string;
+  base?: string;
+  mergedAt?: string;
+  /** 마지막으로 조회에 성공한 시각 */
+  checkedAt?: string;
+  /** 연결을 못 했거나 조건이 맞지 않을 때의 이유 (성공한 확인에서도 남을 수 있음: 예 base 불일치) */
+  note?: string;
+  /** 마지막 조회 실패 (이전 상태는 그대로 둔다) */
+  error?: string;
+  errorAt?: string;
+}
+
+/**
+ * WP와 연결된 GitHub PR과 마지막으로 확인한 상태. WP 완료(Merge) 판단의 근거다.
+ * 현재 브랜치에 계획 파일이 없어도 지우지 않는다 (완료 WP 요약·PR 링크를 계속 보여 주기 위해).
+ */
+export interface PrLinkRecord {
+  wp: string;
+  /** 마지막으로 본 WP 요약 (계획 파일이 없는 브랜치에서도 보여 주기 위해) */
+  title: string;
+  branch: string;
+  base: string;
+  state: WpPrState;
+  repo?: string;
+  number?: number;
+  url?: string;
+  prTitle?: string;
+  mergedAt?: string;
+  closedAt?: string;
+  /** 앱에서 PR을 만들며 연결했는지, 검색(브랜치·base·본문의 WP 표시가 모두 일치)으로 연결했는지 */
+  linkedBy?: 'created' | 'search';
+  /** 마지막으로 조회에 성공한 시각 */
+  checkedAt?: string;
+  /** 마지막 조회 실패 (성공하면 지운다). 실패해도 위의 상태는 그대로 둔다. */
+  error?: string;
+  errorAt?: string;
+  /** ambiguous일 때 자동 연결하지 않은 이유 */
+  note?: string;
+  /** ambiguous일 때 후보 PR */
+  candidates?: { number: number; url: string; state: string }[];
+}
+
+/**
+ * "에디터에서 할 일" step의 사람 확인 기록. 확인할 때의 step 정의 해시와 관련 작업 근거(basis)가 지금과 같을 때만 유효하다.
+ * 체크는 확인 기록일 뿐 빌드·검증·Commit·Push를 대신하지 않는다.
+ */
+export interface GuideCheckRecord {
+  stepHash: string;
+  basis: string;
+  /** 확인한 항목 번호 (0부터) */
+  checked: number[];
+  at: string;
+}
+
 interface RepoData {
   sessions: Record<string, SessionRecord>;
   verify?: Record<string, VerifyRecord>;
+  /** 마지막으로 선택한 WP/CT (화면 복원용) */
+  ui?: { wp?: string; ct?: string };
+  /** WP 펼침·완료 숨김·상세 영역 접힘 */
+  view?: ViewState;
+  /** 이 저장소에서 쓸 Unreal 엔진 폴더 (개인 지정) */
+  ueRoot?: string;
+  archivedSessions?: ArchivedSession[];
+  rebase?: RebaseRecord;
+  /** WP별 Stacked Branch 기록 (선행 브랜치 위에서 시작한 WP) */
+  stacks?: Record<string, StackRecord>;
+  /** WP별 PR 연결과 마지막 확인 상태 */
+  prs?: Record<string, PrLinkRecord>;
+  /** "에디터에서 할 일" 사람 확인 기록 (키: WP/step id). 공용 YAML에는 쓰지 않는다. */
+  guides?: Record<string, GuideCheckRecord>;
+}
+
+interface Settings {
+  theme: ThemeChoice;
+  uiFontSize: number;
+  codeFontSize: number;
+  claudeExe?: string;
+  ghExe?: string;
 }
 
 interface StoreData {
   lastRepo?: string;
+  settings: Settings;
   repos: Record<string, RepoData>;
 }
 
-/** 개인 PC에만 남는 상태 (최근 저장소, Claude 세션). Git으로 공유하지 않는다. */
+const THEMES: ThemeChoice[] = ['system', 'light', 'dark'];
+const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v : undefined);
+const SECTIONS: SectionId[] = ['def', 'log', 'diff', 'verify'];
+
+/** 범위를 벗어나거나 숫자가 아니면 기본값 */
+function fontSize(v: unknown, lim: { min: number; max: number; def: number }): number {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.min(lim.max, Math.max(lim.min, Math.round(v))) : lim.def;
+}
+
+function cleanView(v: unknown): ViewState | undefined {
+  if (!isObj(v)) return undefined;
+  const strs = (a: unknown) => (Array.isArray(a) ? a.filter((x): x is string => typeof x === 'string') : undefined);
+  return {
+    expanded: strs(v.expanded),
+    hideDone: v.hideDone === true,
+    doneOpen: strs(v.doneOpen),
+    completedOpen: v.completedOpen === true,
+    collapsed: strs(v.collapsed)?.filter((x): x is SectionId => SECTIONS.includes(x as SectionId)),
+  };
+}
+
+/**
+ * 개인 PC에만 남는 상태 (최근 저장소, 화면 선택, 테마, 개인 경로, Claude 세션, 검증 결과).
+ * Git으로 공유하지 않는다. 비밀번호·토큰은 저장하지 않는다 (로그인은 각 도구가 관리).
+ */
 export class LocalStore {
   private data: StoreData;
   private readonly file: string;
+  private notices: string[] = [];
 
   constructor(readonly dir: string) {
     this.file = path.join(dir, 'state.json');
+    this.data = this.load();
+    this.syncPersonal();
+  }
+
+  /** 손상된 파일 때문에 앱이 멈추지 않게, 읽지 못하면 백업해 두고 기본값으로 시작한다. */
+  private load(): StoreData {
+    const empty: StoreData = { settings: { theme: 'system', uiFontSize: FONT_LIMITS.ui.def, codeFontSize: FONT_LIMITS.code.def }, repos: {} };
+    if (!fs.existsSync(this.file)) return empty;
+    let raw: unknown;
     try {
-      this.data = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      this.data.repos ??= {};
-    } catch {
-      this.data = { repos: {} };
+      raw = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+    } catch (e) {
+      const backup = path.join(this.dir, `state.broken-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
+      try {
+        fs.renameSync(this.file, backup);
+      } catch {
+        /* 백업 실패해도 기본값으로 계속 */
+      }
+      this.notices.push(`로컬 설정 파일을 읽지 못해 기본값으로 시작했어요 (${(e as Error).message}). 이전 파일: ${backup}`);
+      return empty;
     }
+    if (!isObj(raw)) {
+      this.notices.push('로컬 설정 파일 형식이 올바르지 않아 기본값으로 시작했어요.');
+      return empty;
+    }
+    const s = isObj(raw.settings) ? raw.settings : {};
+    const theme = THEMES.includes(s.theme as ThemeChoice) ? (s.theme as ThemeChoice) : 'system';
+    const repos: Record<string, RepoData> = {};
+    if (isObj(raw.repos)) {
+      for (const [k, v] of Object.entries(raw.repos)) {
+        if (!isObj(v)) continue;
+        repos[k] = { ...(v as unknown as RepoData), sessions: isObj(v.sessions) ? (v.sessions as RepoData['sessions']) : {}, view: cleanView(v.view) };
+      }
+    }
+    const settings: Settings = {
+      theme,
+      uiFontSize: fontSize(s.uiFontSize, FONT_LIMITS.ui),
+      codeFontSize: fontSize(s.codeFontSize, FONT_LIMITS.code),
+      claudeExe: str(s.claudeExe),
+      ghExe: str(s.ghExe),
+    };
+    return { lastRepo: str(raw.lastRepo), settings, repos };
   }
 
   private save() {
-    fs.mkdirSync(this.dir, { recursive: true });
-    const tmp = `${this.file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
-    fs.renameSync(tmp, this.file);
+    try {
+      fs.mkdirSync(this.dir, { recursive: true });
+      const tmp = `${this.file}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
+      fs.renameSync(tmp, this.file);
+    } catch (e) {
+      this.notices.push(`로컬 설정을 저장하지 못했어요: ${(e as Error).message}`);
+    }
+  }
+
+  private syncPersonal() {
+    const ueRoots: Record<string, string> = {};
+    for (const [k, v] of Object.entries(this.data.repos)) if (v.ueRoot) ueRoots[k] = v.ueRoot;
+    setPersonalPaths({ claudeExe: this.data.settings.claudeExe, ghExe: this.data.settings.ghExe, ueRoots });
+  }
+
+  /** 화면에 한 번 보여줄 알림 (손상 복구, 경로 해제 등) */
+  takeNotices(): string[] {
+    const n = this.notices;
+    this.notices = [];
+    return n;
+  }
+
+  addNotice(msg: string) {
+    this.notices.push(msg);
   }
 
   get lastRepo(): string | undefined {
@@ -62,9 +289,71 @@ export class LocalStore {
     this.save();
   }
 
+  get theme(): ThemeChoice {
+    return this.data.settings.theme;
+  }
+
+  set theme(v: ThemeChoice) {
+    this.data.settings.theme = THEMES.includes(v) ? v : 'system';
+    this.save();
+  }
+
+  get fonts(): { ui: number; code: number } {
+    return { ui: this.data.settings.uiFontSize, code: this.data.settings.codeFontSize };
+  }
+
+  setFonts(f: { ui?: number; code?: number }) {
+    if (f.ui !== undefined) this.data.settings.uiFontSize = fontSize(f.ui, FONT_LIMITS.ui);
+    if (f.code !== undefined) this.data.settings.codeFontSize = fontSize(f.code, FONT_LIMITS.code);
+    this.save();
+  }
+
+  get toolPaths(): { claudeExe?: string; ghExe?: string } {
+    return { claudeExe: this.data.settings.claudeExe, ghExe: this.data.settings.ghExe };
+  }
+
+  setToolPath(tool: 'claude' | 'gh', p: string | undefined) {
+    if (tool === 'claude') this.data.settings.claudeExe = p;
+    else this.data.settings.ghExe = p;
+    this.save();
+    this.syncPersonal();
+  }
+
   private repo(root: string) {
-    const key = path.resolve(root).toLowerCase();
-    return (this.data.repos[key] ??= { sessions: {} });
+    return (this.data.repos[repoKey(root)] ??= { sessions: {} });
+  }
+
+  getUeRoot(root: string): string | undefined {
+    return this.repo(root).ueRoot;
+  }
+
+  setUeRoot(root: string, p: string | undefined) {
+    this.repo(root).ueRoot = p;
+    this.save();
+    this.syncPersonal();
+  }
+
+  getSelection(root: string): { wp?: string; ct?: string } | undefined {
+    return this.data.repos[repoKey(root)]?.ui;
+  }
+
+  setSelection(root: string, sel: { wp?: string; ct?: string } | undefined) {
+    const r = this.repo(root);
+    const prev = JSON.stringify(r.ui ?? null);
+    r.ui = sel;
+    if (JSON.stringify(sel ?? null) !== prev) this.save();
+  }
+
+  getView(root: string): ViewState | undefined {
+    return this.data.repos[repoKey(root)]?.view;
+  }
+
+  setView(root: string, view: ViewState) {
+    const r = this.repo(root);
+    const next = cleanView(view);
+    if (JSON.stringify(next ?? null) === JSON.stringify(r.view ?? null)) return;
+    r.view = next;
+    this.save();
   }
 
   getSession(root: string, wp: string, ct: string): SessionRecord | undefined {
@@ -81,6 +370,21 @@ export class LocalStore {
     this.save();
   }
 
+  /** WP의 진행 중 세션을 보관으로 옮긴다. 다음 실행은 새 세션으로 시작한다. */
+  archiveSessions(root: string, wp: string, reason: string): number {
+    const r = this.repo(root);
+    let n = 0;
+    for (const [key, rec] of Object.entries(r.sessions)) {
+      const [w, ct] = key.split('/');
+      if (w !== wp) continue;
+      (r.archivedSessions ??= []).push({ ...rec, wp: w, ct, archivedAt: new Date().toISOString(), reason });
+      delete r.sessions[key];
+      n++;
+    }
+    this.save();
+    return n;
+  }
+
   getVerify(root: string, wp: string, scope: string): VerifyRecord | undefined {
     return this.repo(root).verify?.[`${wp}/${scope}`];
   }
@@ -88,6 +392,62 @@ export class LocalStore {
   setVerify(root: string, wp: string, scope: string, rec: VerifyRecord) {
     const r = this.repo(root);
     (r.verify ??= {})[`${wp}/${scope}`] = rec;
+    this.save();
+  }
+
+  /** WP의 검증 결과를 모두 무효화한다 (로그 파일은 남긴다). */
+  clearVerify(root: string, wp: string): number {
+    const v = this.repo(root).verify ?? {};
+    const keys = Object.keys(v).filter((k) => k.startsWith(`${wp}/`));
+    for (const k of keys) delete v[k];
+    this.save();
+    return keys.length;
+  }
+
+  getGuide(root: string, wp: string, step: string): GuideCheckRecord | undefined {
+    return this.repo(root).guides?.[`${wp}/${step}`];
+  }
+
+  setGuide(root: string, wp: string, step: string, rec: GuideCheckRecord) {
+    (this.repo(root).guides ??= {})[`${wp}/${step}`] = rec;
+    this.save();
+  }
+
+  /** WP의 에디터 확인 기록을 모두 지운다 (Rebase 후 재확인). */
+  clearGuides(root: string, wp: string): number {
+    const g = this.repo(root).guides ?? {};
+    const keys = Object.keys(g).filter((k) => k.startsWith(`${wp}/`));
+    for (const k of keys) delete g[k];
+    if (keys.length) this.save();
+    return keys.length;
+  }
+
+  prLinks(root: string): Record<string, PrLinkRecord> {
+    return this.repo(root).prs ?? {};
+  }
+
+  setPrLink(root: string, wp: string, rec: PrLinkRecord) {
+    (this.repo(root).prs ??= {})[wp] = rec;
+    this.save();
+  }
+
+  getStack(root: string, wp: string): StackRecord | undefined {
+    return this.repo(root).stacks?.[wp];
+  }
+
+  setStack(root: string, wp: string, rec: StackRecord | undefined) {
+    const r = this.repo(root);
+    if (rec) (r.stacks ??= {})[wp] = rec;
+    else if (r.stacks) delete r.stacks[wp];
+    this.save();
+  }
+
+  getRebase(root: string): RebaseRecord | undefined {
+    return this.repo(root).rebase;
+  }
+
+  setRebase(root: string, rec: RebaseRecord | undefined) {
+    this.repo(root).rebase = rec;
     this.save();
   }
 

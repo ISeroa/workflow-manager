@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { personalUeRoot } from './personal.js';
 
 export interface UnrealInfo {
   /** 저장소 루트의 .uproject (없으면 Unreal 프로젝트가 아님) */
@@ -59,7 +60,10 @@ export function detectUnreal(repoRoot: string): UnrealInfo {
   const association = readAssociation(uproject);
   const info: UnrealInfo = { uproject, association };
 
-  const candidates: [string | undefined, string][] = [[process.env.UE_ROOT, 'UE_ROOT 환경 변수']];
+  const candidates: [string | undefined, string][] = [
+    [process.env.UE_ROOT, 'UE_ROOT 환경 변수'],
+    [personalUeRoot(repoRoot), '개인 지정 경로'],
+  ];
   if (association) {
     candidates.push([fromLauncher(association), 'Epic Launcher 설치 목록']);
     candidates.push([regValue(`HKLM\\SOFTWARE\\EpicGames\\Unreal Engine\\${association}`, 'InstalledDirectory'), '레지스트리(설치판)']);
@@ -68,7 +72,7 @@ export function detectUnreal(repoRoot: string): UnrealInfo {
   for (const [dir, source] of candidates) {
     if (dir && hasBuildBat(dir)) return { ...info, engineRoot: path.resolve(dir), source };
   }
-  return { ...info, error: `엔진 ${association ?? '(EngineAssociation 없음)'} 설치 위치를 찾지 못했어요. UE_ROOT 환경 변수에 엔진 폴더를 지정하세요.` };
+  return { ...info, error: `엔진 ${association ?? '(EngineAssociation 없음)'} 설치 위치를 찾지 못했어요. 환경 점검에서 엔진 폴더를 지정하세요.` };
 }
 
 export function isEditorRunning(): boolean {

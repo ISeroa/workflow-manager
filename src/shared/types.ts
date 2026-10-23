@@ -1,8 +1,169 @@
+import type { PrTitleRule } from './prtitle.js';
 // 메인 프로세스와 화면이 함께 쓰는 타입과 상수.
 
 export type PathCategory = 'allowed' | 'outOfScope' | 'protected';
 
-export type TaskState = 'done' | 'next' | 'pending' | 'running' | 'review';
+export type ThemeChoice = 'system' | 'light' | 'dark';
+
+/** 글자 크기(px) 범위와 기본값 */
+export const FONT_LIMITS = { ui: { min: 12, max: 22, def: 14 }, code: { min: 11, max: 22, def: 13 } } as const;
+
+/** 상세 화면에서 접을 수 있는 영역 */
+export type SectionId = 'def' | 'log' | 'diff' | 'verify';
+
+/** 저장소별 화면 펼침 상태 */
+export interface ViewState {
+  /** 펼친 WP id */
+  expanded?: string[];
+  /** (이전 버전) 완료 CT 숨기기. 지금은 WP별 완료 묶음(doneOpen)을 쓴다. */
+  hideDone?: boolean;
+  /** (이전 버전) 커밋 완료 CT 묶음 펼침. 지금은 묶음 없이 모든 CT를 파일 순서로 보여 줘 쓰지 않는다. */
+  doneOpen?: string[];
+  /** 목록 하단 "완료한 WP" 묶음 펼침 */
+  completedOpen?: boolean;
+  /** 접어 둔 상세 영역 */
+  collapsed?: SectionId[];
+}
+
+/** 개인 로컬 설정 (Git에 포함하지 않음) */
+export interface LocalSettings {
+  theme: ThemeChoice;
+  uiFontSize: number;
+  codeFontSize: number;
+  /** 현재 저장소의 화면 펼침 상태 */
+  view?: ViewState;
+  /** 사용자가 지정한 실행 파일 경로. 비어 있으면 자동 탐지 */
+  claudeExe?: string;
+  ghExe?: string;
+  /** 현재 저장소에 지정한 Unreal 엔진 폴더 */
+  ueRoot?: string;
+  /** 현재 저장소에서 마지막으로 선택한 WP/CT */
+  selection?: { wp?: string; ct?: string };
+  /** 복원 중 해제된 항목, 손상 복구 등 한 번 보여줄 알림 */
+  notices: string[];
+}
+
+export type PathKind = 'claude' | 'gh' | 'ue';
+
+/** 진행 중인 Git 작업. kind가 null이면 없음. */
+export interface GitOpState {
+  /** am은 rebase-apply 폴더를 쓰는 패치 적용. rebase 외에는 앱에서 계속·취소를 지원하지 않는다. */
+  kind: 'rebase' | 'am' | 'merge' | 'cherry-pick' | 'revert' | null;
+  /** rebase 방식: rebase-merge(기본) 또는 rebase-apply(--apply) */
+  backend?: 'merge' | 'apply';
+  /** rebase 중인 브랜치 (HEAD는 분리 상태) */
+  branch?: string;
+  origHead?: string;
+  onto?: string;
+  step?: { current: number; total: number };
+  /** 아직 해결되지 않은(unmerged) 파일 */
+  conflicts: string[];
+  /** 충돌 해결 결과 빈 Commit이 되어 멈춤 (자동 skip하지 않음) */
+  emptyStop?: boolean;
+  /** 사용자에게 보여 줄 처리 안내 (지원하지 않는 작업, 빈 Commit 등) */
+  guide?: string;
+}
+
+/** base: 최신 base 반영, parent: Update from Parent, target: Rebase onto Target */
+export type RebaseMode = 'base' | 'parent' | 'target';
+
+/**
+ * Stacked WP 상태. stacked: 선행 PR 대기, parent-updated: 선행 브랜치에 새 Commit,
+ * included: 선행 변경이 대상에 들어 있음(트리 일치)이지만 선행 PR Merge는 아직 확인 못 함,
+ * ready: 연결된 선행 PR이 실제 MERGED로 확인됨(Ready to Rebase),
+ * conflict: Rebase 충돌, broken: Stack Anchor가 작업 브랜치의 조상이 아님, rebased: 최종 대상으로 옮김 완료
+ */
+export type StackState = 'stacked' | 'parent-updated' | 'included' | 'ready' | 'conflict' | 'broken' | 'rebased';
+
+export interface StackView {
+  state: StackState;
+  /** 최종 대상 (예: master)과 실제 ref (예: origin/master) */
+  target: string;
+  targetRef: string;
+  /** 임시 기반(선행) 브랜치와 현재 해시 (삭제됐으면 없음) */
+  parent: string;
+  parentRef?: string;
+  parentHash?: string;
+  anchor: string;
+  /** Stack Anchor 이후의 구현 Commit 수 */
+  commits: number;
+  /** included·ready일 때 판단 근거 / broken일 때 이유 */
+  reason?: string;
+  backups: string[];
+  completedAt?: string;
+  /** 선행 PR (마지막 확인 값). Rebase onto Target 승인 근거 */
+  parentPr?: { number?: number; url?: string; state?: string; base?: string; checkedAt?: string; note?: string; error?: string; errorAt?: string };
+}
+
+/** [Start Stacked] 확인 화면 */
+export interface StackStartPlan {
+  wp: string;
+  branch: string;
+  target: string;
+  /** 선택할 수 있는 선행 브랜치 (로컬·원격) */
+  candidates: string[];
+  parent?: string;
+  parentRef?: string;
+  /** 선택한 선행 브랜치의 현재 해시 = 작업 시작 기준 Commit(Stack Anchor) */
+  anchor?: string;
+  /** 선행 브랜치에만 있고 대상 브랜치에는 아직 없는 Commit (선행 PR 내용) */
+  parentCommits: { hash: string; subject: string }[];
+  blockers: string[];
+  warnings: string[];
+}
+
+export interface RebasePlan {
+  wp: string;
+  mode: RebaseMode;
+  branch: string;
+  base: string;
+  baseRef: string;
+  baseHash: string;
+  headHash: string;
+  /** base에 새로 생긴 Commit 수 */
+  behind: number;
+  /** 다시 쓰일(해시가 바뀔) 작업 브랜치 Commit */
+  rewrite: { hash: string; subject: string }[];
+  /** 원격 작업 브랜치 해시 (없으면 미Push) */
+  remoteHash?: string;
+  /** parent/target: git rebase --onto <baseRef> <upstream> <branch>의 upstream (Stack Anchor) */
+  upstream?: string;
+  blockers: string[];
+  warnings: string[];
+}
+
+export interface RebaseResult {
+  status: 'done' | 'conflict' | 'aborted';
+  message: string;
+  state?: GitOpState;
+  /** 성공 시 이전/새 HEAD와 재작성 수 */
+  from?: string;
+  to?: string;
+  rewritten?: number;
+  archivedSessions?: number;
+  clearedVerify?: number;
+  /** 시작 전에 만든 백업 브랜치 (Stacked 작업) */
+  backup?: string;
+}
+
+/** Push 방식 판단. rewrite는 Rebase로 이력이 바뀐 이미 Push한 브랜치 */
+export interface PushPlan {
+  mode: 'normal' | 'rewrite' | 'blocked' | 'nothing';
+  branch: string;
+  remote: string;
+  localHash: string;
+  /** 확인한 원격 브랜치 해시 (rewrite 시 force-with-lease에 명시) */
+  remoteHash?: string;
+  /** 원격에만 있고 덮어써질 Commit */
+  replaced: { hash: string; subject: string; email: string }[];
+  reasons: string[];
+}
+
+/**
+ * unverified: Rebase 전에는 완료였는데 Rebase 후 branch·base 어디에서도 완료 trailer Commit을 찾지 못함 (확인 필요)
+ * merged: CT 커밋 기록은 찾지 못했지만 WP의 PR Merge가 확인됨 (예: Squash 후 브랜치 삭제). 다시 실행 대상이 아니다.
+ */
+export type TaskState = 'done' | 'next' | 'pending' | 'running' | 'review' | 'unverified' | 'merged';
 
 export interface VerifyItemView {
   name: string;
@@ -59,6 +220,12 @@ export interface TaskView {
   state: TaskState;
   hash?: string;
   subject?: string;
+  /** 작업 브랜치에는 완료 Commit이 없고 base에 같은 WP·CT trailer Commit이 있어 완료로 본 경우 (hash는 base 쪽 Commit) */
+  inBase?: boolean;
+  /** state가 unverified일 때: Rebase 전 완료 근거 Commit과 Rebase 전 HEAD (복구 안내용) */
+  lost?: { hash: string; origHead: string };
+  /** 완료 Commit이 원격 작업 브랜치에 있는지 (원격 브랜치가 없으면 undefined) */
+  pushed?: boolean;
   session?: { sessionId: string; runs: number; lastOutcome?: RunOutcome; extraAllow: string[] };
 }
 
@@ -70,6 +237,8 @@ export interface RemoteView {
   ahead: number;
   /** 로컬에 없는 원격 Commit 수 */
   behind: number;
+  /** 원격과 로컬 이력이 갈라짐 (예: Rebase 후). 이력 덮어쓰기 Push가 필요 */
+  rewriteNeeded: boolean;
 }
 
 export interface PrInfo {
@@ -78,6 +247,41 @@ export interface PrInfo {
   state: 'OPEN' | 'CLOSED' | 'MERGED';
   isDraft: boolean;
   title: string;
+}
+
+/**
+ * WP의 PR 상태 (마지막으로 확인된 값). none: 연결된 PR 없음, draft/open: Merge 대기, merged: WP 완료,
+ * closed: 병합 없이 닫힘, ambiguous: 후보가 여럿이거나 WP 표시가 없어 자동 연결하지 않음
+ */
+export type WpPrState = 'none' | 'open' | 'draft' | 'merged' | 'closed' | 'ambiguous';
+
+export interface WpPrView {
+  state: WpPrState;
+  repo?: string;
+  number?: number;
+  url?: string;
+  title?: string;
+  mergedAt?: string;
+  closedAt?: string;
+  /** 마지막으로 조회에 성공한 시각 */
+  checkedAt?: string;
+  /** 마지막 조회가 실패했으면 이유와 시각 (state는 이전 확인 값) */
+  error?: string;
+  errorAt?: string;
+  /** ambiguous일 때 자동 연결하지 않은 이유 */
+  note?: string;
+  candidates?: { number: number; url: string; state: string }[];
+}
+
+/** PR Merge가 확인된 WP. 현재 브랜치에 계획 파일이 없어도 요약과 PR 링크를 보여 준다. */
+export interface CompletedWp {
+  id: string;
+  title: string;
+  branch: string;
+  base: string;
+  pr: WpPrView;
+  /** 현재 브랜치의 .workflow에 이 WP 계획이 있는지 */
+  inPlan: boolean;
 }
 
 export interface PackageView {
@@ -93,6 +297,75 @@ export interface PackageView {
   allDone: boolean;
   isCurrentBranch: boolean;
   branchExists: boolean;
+  /** 선행 브랜치 위에서 시작한 WP면 Stacked 상태 */
+  stack?: StackView;
+  /** 연결된 PR의 마지막 확인 상태 (연결·확인한 적이 없으면 없음) */
+  pr?: WpPrView;
+  /** PR Merge가 확인돼 완료된 WP */
+  merged: boolean;
+  /** editor-guide.yaml이 있으면 "에디터에서 할 일" (파일 순서) */
+  guide?: GuideStepView[];
+}
+
+export interface GuideItemView {
+  target?: string;
+  action: string;
+  expected: string;
+  /** 에디터 종료 → 일반 빌드 → 재실행 필요 */
+  restartEditor: boolean;
+  /** 사람이 확인했다고 체크함 (유효한 기록만) */
+  checked: boolean;
+}
+
+export interface GuideStepView {
+  id: string;
+  title: string;
+  /** after: 이 CT 커밋 완료 후 / beforePr: PR 생성 전 */
+  after?: string;
+  beforePr: boolean;
+  items: GuideItemView[];
+  /** 확인할 시점이 됐는지 (after CT 커밋 완료, 또는 PR 전: 모든 CT 커밋 완료) */
+  due: boolean;
+  /** 모든 항목 확인 완료 */
+  complete: boolean;
+  /** 예전 확인이 무효가 된 이유 (안내 변경, 관련 CT 변경) */
+  stale?: string;
+  /** due && !complete일 때 막는 것 (예: CT-003 실행, PR 생성) */
+  blocks?: string;
+}
+
+/** 상단 [브랜치 변경]에서 보여 줄 로컬 브랜치와 전환 차단 사유 */
+export interface BranchSwitchView {
+  current: string;
+  /** 로컬 브랜치. 지금 계획(.workflow)의 WP 브랜치면 그 WP id */
+  branches: { name: string; wp?: string }[];
+  blockers: string[];
+  /** 전환을 막는 미커밋 변경 파일 */
+  dirtyFiles: string[];
+}
+
+/** 이 앱이 지금 실제로 실행 중인 작업 종류 */
+export type ActivityKind = 'claude' | 'verify' | 'fetch' | 'commit' | 'push' | 'rebase' | 'switch' | 'pr';
+
+/**
+ * 메인 프로세스 메모리에만 있는 실행 상태. 저장하지 않으므로 앱을 다시 켜면 비어 있다
+ * (저장된 "실행 중" 값을 믿지 않는다). 진행률은 근거가 없어 두지 않는다.
+ */
+export interface Activity {
+  id: number;
+  kind: ActivityKind;
+  /** 예: "Claude 실행 중" */
+  label: string;
+  wp?: string;
+  /** CT id 또는 PACKAGE_SCOPE */
+  target?: string;
+  /** 브랜치 이름 등 보조 정보 */
+  detail?: string;
+  startedAt: number;
+  /** 마지막으로 출력이 온 시각. 출력이 없는 작업(Commit 등)은 비어 있다. */
+  lastOutputAt?: number;
+  /** 앱에서 중단을 지원하는 작업 (Claude, 검증) */
+  cancellable: boolean;
 }
 
 export interface Snapshot {
@@ -106,9 +379,17 @@ export interface Snapshot {
   errors: string[];
   mode: 'team' | 'solo';
   packages: PackageView[];
+  /** PR Merge가 확인된 WP (현재 브랜치 계획에 없는 WP 포함) */
+  completed: CompletedWp[];
+  /** PR 상태 확인 중 */
+  prChecking: boolean;
   remote?: RemoteView;
+  /** 진행 중인 Git 작업 (Rebase 충돌 등) */
+  gitOp?: GitOpState;
   running?: { wp: string; ct: string };
   verifying?: { wp: string; scope: string };
+  /** 지금 앱이 실행 중인 작업 (메모리 기준) */
+  activities: Activity[];
   claudeExe?: string;
   claudeError?: string;
   ghExe?: string;
@@ -147,7 +428,12 @@ export interface RunEventMessage {
   wp: string;
   ct: string;
   event: RunEvent;
+  /** 메인 프로세스에서 매긴 순번. 별도 창이 버퍼와 실시간 이벤트를 중복 없이 합치는 데 쓴다. */
+  seq: number;
 }
+
+/** 읽기 전용 별도 창 종류 */
+export type ViewerKind = 'log' | 'diff';
 
 export interface ChangedFile {
   path: string;
@@ -201,6 +487,12 @@ export interface PrView {
   body: string;
   base: string;
   branch: string;
+  /** 대상 저장소의 PR 제목 규칙 (project.yaml pr_title). 없으면 미설정 */
+  titleRule?: PrTitleRule;
+  /** 제목 초안에 대한 안내 (규칙 미설정, type 미정 등) */
+  titleNote?: string;
+  /** 규칙이 미설정일 때 대상 저장소에서 찾은 참고 단서 (자동으로 적용하지 않음) */
+  titleHints: string[];
 }
 
 export interface PrRequest {
@@ -231,6 +523,10 @@ export interface DoctorCheck {
   action?: { label: string; action: FixAction };
   /** 버튼 대신 열 수 있는 안내 링크 */
   link?: { label: string; url: string };
+  /** 경로를 직접 지정할 수 있는 항목 */
+  pathKind?: PathKind;
+  /** 개인 지정 경로를 쓰는 중이면 그 경로 */
+  pathCustom?: string;
 }
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string };
@@ -239,6 +535,8 @@ export interface WfApi {
   openRepo(path?: string): Promise<IpcResult<Snapshot | null>>;
   snapshot(): Promise<IpcResult<Snapshot | null>>;
   startPackage(wp: string): Promise<IpcResult<{ message: string }>>;
+  branches(): Promise<IpcResult<BranchSwitchView>>;
+  switchBranch(name: string): Promise<IpcResult<{ message: string }>>;
   commitPlan(wp: string): Promise<IpcResult<{ hash: string }>>;
   start(wp: string, ct: string): Promise<IpcResult<null>>;
   revise(wp: string, ct: string, req: ReviseRequest): Promise<IpcResult<null>>;
@@ -250,10 +548,39 @@ export interface WfApi {
   fetch(): Promise<IpcResult<null>>;
   push(wp: string): Promise<IpcResult<{ output: string }>>;
   prView(wp: string): Promise<IpcResult<PrView>>;
+  pushPlan(wp: string): Promise<IpcResult<PushPlan>>;
+  /** confirmPersonal: 다른 팀원이 쓰거나 기반으로 작업하지 않는 개인 브랜치라는 사용자 확인 */
+  pushRewrite(wp: string, expectedRemoteHash: string, confirmPersonal: boolean): Promise<IpcResult<{ output: string }>>;
+  rebasePlan(wp: string, mode?: RebaseMode): Promise<IpcResult<RebasePlan>>;
+  rebaseStart(wp: string, expected: { headHash: string; baseHash: string; upstream?: string }, mode?: RebaseMode): Promise<IpcResult<RebaseResult>>;
+  stackStartPlan(wp: string, parent?: string): Promise<IpcResult<StackStartPlan>>;
+  startStacked(wp: string, parent: string, expectedAnchor: string): Promise<IpcResult<{ message: string }>>;
+  rebaseContinue(): Promise<IpcResult<RebaseResult>>;
+  rebaseAbort(): Promise<IpcResult<RebaseResult>>;
   createPr(wp: string, req: PrRequest): Promise<IpcResult<{ url: string }>>;
   openExternal(url: string): Promise<IpcResult<null>>;
   doctor(): Promise<IpcResult<DoctorCheck[]>>;
+  settings(): Promise<IpcResult<LocalSettings>>;
+  setTheme(theme: ThemeChoice): Promise<IpcResult<LocalSettings>>;
+  setFonts(fonts: { ui?: number; code?: number }): Promise<IpcResult<LocalSettings>>;
+  saveSelection(sel: { wp?: string; ct?: string } | null): Promise<IpcResult<null>>;
+  saveView(view: ViewState): Promise<IpcResult<null>>;
+  /** "에디터에서 할 일" 항목 확인 체크 (사람의 확인 기록일 뿐 다른 단계를 통과 처리하지 않음) */
+  checkGuide(wp: string, step: string, index: number, checked: boolean): Promise<IpcResult<null>>;
+  /** 텍스트를 클립보드에 복사 (대상 경로 복사) */
+  copyText(text: string): Promise<IpcResult<null>>;
+  /** 연결된 PR 상태를 GitHub에서 다시 확인한다 (중복 호출은 하나로 합친다) */
+  checkPrs(): Promise<IpcResult<{ checked: number; errors: number }>>;
+  pickPath(kind: PathKind): Promise<IpcResult<LocalSettings>>;
+  clearPath(kind: PathKind): Promise<IpcResult<LocalSettings>>;
   fix(action: FixAction): Promise<IpcResult<FixResult>>;
   onRunEvent(cb: (msg: RunEventMessage) => void): () => void;
   onVerifyEvent(cb: (msg: VerifyEventMessage) => void): () => void;
+  onActivity(cb: (list: Activity[]) => void): () => void;
+  /** 이번 앱 실행에서 메인 프로세스가 받아 둔 CT 실행 로그 (별도 창·새로고침 복원용) */
+  runLog(wp: string, ct: string): Promise<IpcResult<RunEventMessage[]>>;
+  /** 읽기 전용 별도 창 열기 (본창에서만) */
+  openViewer(kind: ViewerKind, wp: string, ct: string): Promise<IpcResult<null>>;
+  /** 테마·글자 설정이 바뀌면 모든 창에 알린다 */
+  onSettings(cb: (st: LocalSettings) => void): () => void;
 }

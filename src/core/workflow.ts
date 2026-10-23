@@ -1,6 +1,8 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
+import { CONVENTIONAL_TYPES, type PrTitleRule } from '../shared/prtitle.js';
 
 export interface ProjectConfig {
   base: string;
@@ -11,6 +13,8 @@ export interface ProjectConfig {
   commands: Record<string, string>;
   verifyTimeoutMinutes: number;
   claude: { maxTurns: number; model?: string; timeoutMinutes: number };
+  /** 대상 저장소의 PR 제목 규칙 (project.yaml pr_title). 없으면 미설정이며 형식을 정하지 않는다. */
+  prTitle?: PrTitleRule;
 }
 
 export interface VerifyItem {
@@ -40,7 +44,12 @@ export interface PackageDef {
   base: string;
   protected: string[];
   verify: VerifyItem[];
+  /** PR 제목 초안의 type·scope (package.yaml pr_type·pr_scope, 선택) */
+  prType?: string;
+  prScope?: string;
   tasks: TaskDef[];
+  /** 앱 전용 "Unreal Editor에서 할 일" (editor-guide.yaml, 선택). Claude 프롬프트에는 넣지 않는다. */
+  editorGuide?: GuideStep[];
   dir: string;
   dirName: string;
 }
@@ -149,6 +158,122 @@ function readYaml(file: string, rel: string, errors: string[]): Obj | null {
   }
 }
 
+export interface GuideItem {
+  /** 대상 에셋·경로 (선택) */
+  target?: string;
+  /** 해야 할 설정 또는 실행 절차 */
+  action: string;
+  /** 기대 결과 */
+  expected: string;
+  /** 에디터 종료 → 일반 빌드 → 재실행이 필요함 */
+  restartEditor: boolean;
+}
+
+export interface GuideStep {
+  id: string;
+  /** 이 CT의 커밋 완료 후 (after) */
+  after?: string;
+  /** PR 생성 전 (before: PR) */
+  beforePr: boolean;
+  title: string;
+  items: GuideItem[];
+  /** 이 step 정의의 해시. 내용이 바뀌면 확인 기록을 무효로 본다. */
+  hash: string;
+}
+
+export const EDITOR_GUIDE_FILE = 'editor-guide.yaml';
+
+/**
+ * WP 폴더의 editor-guide.yaml (앱 전용, 선택). 사람이 쓴 안내만 읽고, 코드에서 절차를 추측하지 않는다.
+ * 잘못된 형식은 조용히 무시하지 않고 .workflow 오류로 알린다 (오류가 있으면 작업 실행·PR 생성이 막힌다).
+ */
+function readEditorGuide(dir: string, dirName: string, tasks: TaskDef[], errors: string[]): GuideStep[] | undefined {
+  const file = path.join(dir, EDITOR_GUIDE_FILE);
+  if (!fs.existsSync(file)) return undefined;
+  const rel = `.workflow/changes/${dirName}/${EDITOR_GUIDE_FILE}`;
+  const before = errors.length;
+  const doc = readYaml(file, rel, errors);
+  if (!doc) return [];
+  const rawSteps = doc.steps;
+  if (!Array.isArray(rawSteps) || rawSteps.length === 0) {
+    errors.push(`${rel}: 'steps'는 하나 이상 있는 목록이어야 해요.`);
+    return [];
+  }
+  const unknown = Object.keys(doc).filter((k) => k !== 'steps');
+  if (unknown.length) errors.push(`${rel}: 알 수 없는 항목 ${unknown.join(', ')}`);
+  const ctIds = new Set(tasks.map((t) => t.id));
+  const seen = new Set<string>();
+  const steps: GuideStep[] = [];
+  rawSteps.forEach((raw, i) => {
+    const where = `${rel}: steps[${i}]`;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      errors.push(`${where}는 id·title·items를 가진 항목이어야 해요.`);
+      return;
+    }
+    const s = raw as Obj;
+    const bad = Object.keys(s).filter((k) => !['id', 'after', 'before', 'title', 'items'].includes(k));
+    if (bad.length) errors.push(`${where}: 알 수 없는 항목 ${bad.join(', ')} (after/before 철자를 확인하세요)`);
+    const r = new Reader(where, errors);
+    const id = r.str(s, 'id', true);
+    if (id && seen.has(id)) errors.push(`${where}: id '${id}'가 중복됐어요.`);
+    if (id) seen.add(id);
+    const after = s.after === undefined || s.after === null ? '' : r.str(s, 'after', false);
+    const beforeRaw = s.before === undefined || s.before === null ? '' : r.str(s, 'before', false);
+    if (!!after === !!beforeRaw) errors.push(`${where}: after: CT-ID 또는 before: PR 중 하나만 지정해야 해요.`);
+    if (after && !ctIds.has(after)) errors.push(`${where}: after의 '${after}'는 이 WP에 없는 CT예요.`);
+    if (beforeRaw && beforeRaw !== 'PR') errors.push(`${where}: before는 PR만 쓸 수 있어요 ('${beforeRaw}').`);
+    const title = r.str(s, 'title', true);
+    const items: GuideItem[] = [];
+    if (!Array.isArray(s.items) || s.items.length === 0) errors.push(`${where}: 'items'는 하나 이상 있는 목록이어야 해요.`);
+    else
+      s.items.forEach((it: unknown, j: number) => {
+        const iw = `${where}.items[${j}]`;
+        if (!it || typeof it !== 'object' || Array.isArray(it)) {
+          errors.push(`${iw}는 action·expected를 가진 항목이어야 해요.`);
+          return;
+        }
+        const o = it as Obj;
+        const badI = Object.keys(o).filter((k) => !['target', 'action', 'expected', 'restart_editor'].includes(k));
+        if (badI.length) errors.push(`${iw}: 알 수 없는 항목 ${badI.join(', ')}`);
+        const ir = new Reader(iw, errors);
+        if (o.restart_editor !== undefined && typeof o.restart_editor !== 'boolean') errors.push(`${iw}: restart_editor는 true 또는 false여야 해요.`);
+        items.push({
+          target: ir.str(o, 'target', false) || undefined,
+          action: ir.str(o, 'action', true),
+          expected: ir.str(o, 'expected', true),
+          restartEditor: o.restart_editor === true,
+        });
+      });
+    const def = { id, after: after || undefined, beforePr: beforeRaw === 'PR', title, items };
+    steps.push({ ...def, hash: crypto.createHash('sha1').update(JSON.stringify(def)).digest('hex') });
+  });
+  // 오류가 있으면 일부만 맞는 안내로 진행하지 않도록 단계는 그대로 두되, 오류 목록이 작업을 막는다.
+  return errors.length > before ? steps.filter((x) => x.id) : steps;
+}
+
+/**
+ * project.yaml의 pr_title: 문자열(conventional | plain) 또는 { style, types?, scopes?, require_scope? }.
+ * 지원하지 않는 값은 오류로 알리고 규칙을 정하지 않는다.
+ */
+function readPrTitle(v: unknown, errors: string[]): PrTitleRule | undefined {
+  if (v === undefined || v === null) return undefined;
+  const where = '.workflow/project.yaml: pr_title';
+  const o = (typeof v === 'string' ? { style: v } : v) as Obj;
+  if (!o || typeof o !== 'object' || Array.isArray(o)) {
+    errors.push(`${where}는 conventional, plain 또는 { style: ... } 형식이어야 해요.`);
+    return undefined;
+  }
+  const style = typeof o.style === 'string' ? o.style.trim() : '';
+  if (style !== 'conventional' && style !== 'plain') {
+    errors.push(`${where}.style '${style}'는 지원하지 않아요. 지원: conventional, plain`);
+    return undefined;
+  }
+  const r = new Reader(where, errors);
+  const types = r.list(o, 'types', false);
+  const scopes = r.list(o, 'scopes', false);
+  return { style, types: types.length ? types : CONVENTIONAL_TYPES, scopes: scopes.length ? scopes : undefined, requireScope: o.require_scope === true };
+}
+
 export function loadWorkflow(root: string): Workflow {
   const errors: string[] = [];
   const wfDir = path.join(root, '.workflow');
@@ -191,6 +316,7 @@ export function loadWorkflow(root: string): Workflow {
     project.claude.timeoutMinutes = r.num(c, 'timeout_minutes', 30);
     const model = r.str(c, 'model', false);
     if (model) project.claude.model = model;
+    project.prTitle = readPrTitle(pDoc.pr_title, errors);
   }
 
   const changesDir = path.join(wfDir, 'changes');
@@ -221,6 +347,8 @@ export function loadWorkflow(root: string): Workflow {
       base: r.str(doc, 'base', false, project.base),
       protected: r.list(doc, 'protected', false),
       verify: r.verify(doc, 'verify', project.commands),
+      prType: r.str(doc, 'pr_type', false) || undefined,
+      prScope: r.str(doc, 'pr_scope', false) || undefined,
       tasks: [],
       dir,
       dirName,
@@ -252,8 +380,19 @@ export function loadWorkflow(root: string): Workflow {
         file: relTask,
       });
     }
+    pkg.editorGuide = readEditorGuide(dir, dirName, pkg.tasks, errors);
     packages.push(pkg);
   }
+
+  // WP ID는 trailer·기록의 키라서 프로젝트 전체에서 유일해야 한다. CT ID는 WP 안에서만 유일하면 된다.
+  // 작업 브랜치도 WP마다 달라야 브랜치→WP 판단이 하나로 정해진다.
+  const dup = (key: (p: PackageDef) => string, what: string) => {
+    const by = new Map<string, string[]>();
+    for (const p of packages) if (key(p)) by.set(key(p), [...(by.get(key(p)) ?? []), p.dirName]);
+    for (const [k, dirs] of by) if (dirs.length > 1) errors.push(`${what} '${k}'가 여러 WP에서 쓰여요: ${dirs.map((d) => `.workflow/changes/${d}`).join(', ')}`);
+  };
+  dup((p) => p.id, 'WP id');
+  dup((p) => p.branch, '작업 브랜치');
 
   return { project, packages, errors };
 }
