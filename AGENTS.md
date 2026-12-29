@@ -53,8 +53,8 @@ Workflow Manager는 Windows용 Electron + TypeScript 데스크톱 앱이다. 저
 ## 외부 도구와 비용 안전
 
 - 테스트는 기본적으로 `fake-claude`와 `fake-gh`를 사용한다.
-- 실제 Claude를 호출하는 `npm run e2e`와 `npm run smoke:ui`는 사용자가 명시적으로 승인하지 않으면 실행하지 않는다.
-- `smoke:ui` 실행 전 `WF_CLAUDE_EXE`가 fake Claude를 가리키는지 확인한다.
+- `npm run e2e`는 실제 Claude를 호출하는 실환경 테스트이므로 사용자가 명시적으로 승인하지 않으면 실행하지 않는다.
+- `smoke:ui`를 포함한 자동 테스트는 `WF_TEST=1`과 fake Claude를 사용하며, fake 설정이 없으면 실제 Claude로 넘어가지 않고 실패해야 한다.
 - 실제 GitHub 쓰기 작업, PR 생성·Merge, 원격 Push는 명시적 승인 없이 수행하지 않는다.
 - 실제 GitHub 확인이 필요하면 우선 읽기 전용 명령만 사용한다.
 

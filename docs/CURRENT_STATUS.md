@@ -17,6 +17,8 @@
 - PR Merge 기반 WP 완료 처리
 - PR 제목 규칙
 - Unreal Editor Guide
+- Editor Guide 체크 부분 갱신 (중간 체크는 카드만 갱신, 완료·완료 취소 때만 전체 갱신, 미커밋)
+- 작업 대화(같은 세션 추가 작업), 포커스 복귀 기반 외부 변경 동기화, 검토 내용 지문 기반 Commit 차단 (2026-12-26, 미커밋)
 - 설정 저장, Viewer, 실행 상태 UI
 - fake Claude 격리와 `spawn EFTYPE` 제거
 - 기능별 E2E와 Electron Smoke
@@ -25,29 +27,32 @@
 
 - `typecheck`: 통과
 - `e2e:isolation`: 13/13
-- `e2e:guide`: 41/41
+- `e2e:guide`: 74/74 (2026-11-27, 체크 부분 갱신 반영 후)
 - `e2e:prtitle`: 20/20
 - `e2e:complete`: 28/28
 - `e2e:rebase`: 74/74
 - `e2e:stack`: 83/83
-- `smoke:guide`: 13/13
+- `smoke:guide`: 28/28, 캡처 5/5 (2026-11-27, 중간 체크 전체 갱신 0회·완료/완료 취소 1회 확인)
 - `smoke:prtitle`: 6/6
 - `smoke:complete`: 13/13
 - `smoke:stack`: 9/9
 - `smoke:rebase`: 17/17
 - `smoke:settings`: 14/14
-- `smoke:view`: 61/61, 캡처 12/12 (`EFTYPE` 예외 제거 전 실행)
+- `smoke:view`: 61/61, 캡처 12/12 (`EFTYPE` 예외 제거 후 최종 재실행 통과)
 - `smoke:recovery`: 8/8, 캡처 2/2
 - `smoke:ui`: 15/15
 - `smoke:doctor`: 10/10
+
+추가 작업·외부 변경 동기화 반영 후 재실행 (2026-12-26): `typecheck` 통과, `e2e:followup` 44/44, `smoke:followup` 29/29, `e2e:guide` 74/74, `e2e:retry` 31/31, `e2e:isolation` 13/13, `e2e:prtitle` 20/20, `e2e:complete` 28/28, `e2e:rebase` 74/74, `e2e:stack` 83/83, `smoke:ui` 15/15, `smoke:view` 61/61, `smoke:guide` 28/28, `smoke:settings` 14/14, `smoke:complete` 13/13, `smoke:recovery` 8/8, `smoke:stack` 9/9, `smoke:rebase` 17/17, `smoke:prtitle` 통과. `smoke:doctor`는 실행하지 않았다.
+
+- `smoke:guide` step 5는 다른 스모크와 동시에 실행했을 때 한 번 실패했고(27/28) 단독 재실행에서 통과했다. PR 화면이 다시 조회되는 순간과 클릭이 겹친 것으로 보이며 원인은 `확인 필요`다.
 
 전체 회귀 뒤 fake Claude `EFTYPE` 제거를 적용했고 `typecheck`, `e2e:isolation`, `smoke:doctor`를 다시 통과했다.
 
 ## 남은 결정과 한계
 
-- `smoke:view`의 `EFTYPE` 예외 제거 후 최종 재실행
 - `smoke:doctor`가 실제 `winget`을 실행하는 경로의 격리
-- 실제 Unreal Editor 검증
+- 실제 Unreal Editor 검증 (대형 저장소·대형 에셋에서 포커스 동기화에 걸리는 시간 포함)
 - 실제 Claude E2E
 - 별도 승인 후 실제 GitHub PR·Merge 통합 검증
 - 앱 밖에서 시작한 Rebase
@@ -55,7 +60,6 @@
 
 ## 다음 순서
 
-1. `smoke:view` 최종 재실행
-2. `smoke:doctor` winget 실행 격리 설계
-3. Commit Diff 검토
-4. 승인 후 실제 GitHub 통합 검증
+1. `smoke:doctor` winget 실행 격리 설계
+2. 변경 Diff 검토와 Commit 범위 결정
+3. 승인 후 실제 GitHub 통합 검증
