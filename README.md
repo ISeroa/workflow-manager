@@ -28,13 +28,13 @@ PC별 설치와 로그인 절차는 [SETUP.md](SETUP.md)를 참고한다.
 └─ changes/
    └─ WP-7K3M/
       ├─ package.yaml
-      ├─ editor-guide.yaml       # 선택
+      ├─ editor-guide.yaml       # Unreal 대상 WP에 필수
       └─ tasks/
          ├─ CT-001.yaml
          └─ CT-002.yaml
 ```
 
-설정 예시와 CT/WP/Rebase/Stacked 규칙은 [docs/WORKFLOW.md](docs/WORKFLOW.md)에 있다.
+설정 예시와 CT/WP/Rebase/Stacked 규칙은 [docs/WORKFLOW.md](docs/WORKFLOW.md)에 있다. Unreal 대상 WP는 모두 `editor-guide.yaml`을 포함하며, [기본 템플릿](docs/templates/editor-guide.yaml)을 WP에 맞게 수정해 사용한다.
 
 ## 개발 명령
 

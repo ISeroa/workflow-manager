@@ -39,6 +39,17 @@ Workflow Manager는 Windows용 Electron + TypeScript 데스크톱 앱이다. 저
 - Git 상태와 Commit trailer가 완료 여부의 기준이다. 화면 캐시를 진실 소스로 사용하지 않는다.
 - 자동 stash, 강제 checkout, `git reset --hard`, `git push --force`를 추가하지 않는다.
 
+## WP 작성 규칙
+
+- Unreal 대상 저장소에서 새 WP를 만들 때 `.workflow/changes/WP-XXXX/editor-guide.yaml`을 반드시 함께 작성한다.
+- 모든 WP에 `before: PR` 최종 Unreal Editor/PIE 확인 step을 하나 이상 둔다.
+- 에셋·Blueprint·Data Asset·Project Settings를 연결하거나 저장해 Git 변경이 생기면 해당 CT의 `before_commit: CT-ID` step으로 작성한다.
+- `after: CT-ID`는 해당 CT Commit 뒤 Git 변경 없이 확인하는 절차에만 사용한다.
+- 각 item은 `target`, `action`, `expected`, 필요한 `restart_editor`를 구체적으로 적는다.
+- 실제 경로나 절차를 확정할 수 없으면 추측하지 말고 `확인 필요`로 보고한다.
+- `verify.manual`과 중복하지 않고 에디터에서만 수행할 수 있는 절차를 작성한다.
+- `docs/templates/editor-guide.yaml`을 기본으로 복사하되 placeholder를 그대로 남기지 않는다.
+
 ## 외부 도구와 비용 안전
 
 - 테스트는 기본적으로 `fake-claude`와 `fake-gh`를 사용한다.

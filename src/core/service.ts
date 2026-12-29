@@ -14,6 +14,7 @@ import {
   type ChangesView,
   type ConversationSession,
   type CompletedWp,
+  type GuideCheckResult,
   type GuideStepView,
   type CommitRequest,
   type GitOpState,
@@ -52,7 +53,7 @@ import { LocalStore, type ParentPrRecord, type PrLinkRecord, type SessionRecord,
 import { commitsIn, gitOpState, isAncestor, patchEquivalent, pushWithLease, revParse, runRebase } from './rebase.js';
 import { detectUnreal } from './unreal.js';
 import { treeFingerprint, treeState, VerifyRun, type TreeState } from './verify.js';
-import { loadWorkflow, type PackageDef, type TaskDef, type VerifyItem, type Workflow } from './workflow.js';
+import { loadWorkflow, type GuideStep, type PackageDef, type TaskDef, type VerifyItem, type Workflow } from './workflow.js';
 
 /** 사용자에게 그대로 보여줄 수 있는 오류 */
 export class UserError extends Error {}
@@ -93,7 +94,7 @@ async function prTitleHints(root: string, baseRef: string): Promise<string[]> {
 
 /** 확인되지 않은 에디터 안내로 막을 때의 문구 */
 const guideBlockText = (st: GuideStepView, what: string) =>
-  `에디터에서 할 일 ${st.id} "${st.title}"(${st.after ? `${st.after} 커밋 후` : 'PR 생성 전'})을 확인해야 ${what}. 앱의 [에디터에서 할 일 보기]에서 항목을 확인하세요.${st.stale ? ` (${st.stale})` : ''}`;
+  `에디터에서 할 일 ${st.id} "${st.title}"(${st.after ? `${st.after} 커밋 후` : st.beforeCommit ? `${st.beforeCommit} Commit 전` : 'PR 생성 전'})을 확인해야 ${what}. 앱의 [에디터에서 할 일 보기]에서 항목을 확인하세요.${st.stale ? ` (${st.stale})` : ''}`;
 
 /** refs/remotes/origin/x → origin/x, refs/heads/x → x */
 const shortRef = (ref: string) => ref.replace(/^refs\/(remotes|heads)\//, '');
@@ -1115,6 +1116,9 @@ export class WorkflowService extends EventEmitter {
       if (head !== rec.startHead) blockers.push(`HEAD가 실행 중에 바뀌었어요 (${rec.startHead.slice(0, 7)} → ${head.slice(0, 7)}).`);
     }
     if (files.length === 0) blockers.push('Commit할 변경이 없어요.');
+    // before_commit: 이 CT의 에디터 작업(에셋 변경)을 마치기 전에는 Commit하지 않는다. commit()도 이 목록으로 다시 막는다.
+    const guidePending = this.pendingCommitGuide(ct, await this.guideView(root, pkg, await deriveDone(root, pkg, this.wf!.project), false));
+    if (guidePending) blockers.push(guideBlockText(guidePending, `${ct}를 Commit할 수 있어요`));
     // Claude는 보호 경로를 편집할 수 없으므로(권한 거부, 셸 없음) 여기 남은 보호 경로 변경은 사람이 한 것이다.
     // 계획 파일(.workflow)만 따로 Commit하도록 막고, 나머지는 사람이 직접 확인하면 포함할 수 있다.
     const plan = files.filter((f) => f.path.startsWith('.workflow/') || f.origPath?.startsWith('.workflow/'));
@@ -1218,7 +1222,11 @@ export class WorkflowService extends EventEmitter {
     const pkg = this.pkgOf(wp);
     this.requireNotMerged(root, wp);
     this.requireNoLostBefore(pkg, ct, await this.lostAfterRebase(root, pkg));
-    this.requireGuideClear(pkg, ct, await this.guideView(root, pkg, await deriveDone(root, pkg, this.wf!.project), false));
+    const guide = await this.guideView(root, pkg, await deriveDone(root, pkg, this.wf!.project), false);
+    this.requireGuideClear(pkg, ct, guide);
+    // UI가 막지 못해도 확인이 끝나지 않은 before_commit 안내가 있으면 Commit하지 않는다.
+    const pendingGuide = this.pendingCommitGuide(ct, guide);
+    if (pendingGuide) throw new UserError(guideBlockText(pendingGuide, `${ct}를 Commit할 수 있어요`));
     const { view, paths } = await this.review(wp, ct);
     // 검토하지 않은 변경이 섞이지 않게, 다른 조건보다 먼저 화면에서 본 내용 그대로인지 확인한다.
     if (!req.reviewed || req.reviewed !== view.fingerprint) throw new UserError(REVIEW_CHANGED);
@@ -1664,6 +1672,9 @@ export class WorkflowService extends EventEmitter {
     const branch = pkg.branch;
     const localHash = (await revParse(root, `refs/heads/${branch}`)) ?? '';
     const base = { branch, remote, localHash, replaced: [] as PushPlan['replaced'], reasons: [] as string[] };
+    // Editor Guide가 현재 확인 시점이면 원격 조회보다 먼저 막는다. 일반 Push와 이력 덮어쓰기 Push가 같은 규칙을 쓴다.
+    const pendingGuide = await this.pendingPushGuide(root, pkg);
+    if (pendingGuide) return { ...base, mode: 'blocked', reasons: [guideBlockText(pendingGuide, 'Push할 수 있어요')] };
     // 원격의 실제 해시를 확인한다 (로컬 추적 ref는 오래됐을 수 있다).
     const ls = await git(root, ['ls-remote', '--heads', remote, branch], { GIT_TERMINAL_PROMPT: '0' });
     if (ls.code !== 0) {
@@ -1897,14 +1908,18 @@ export class WorkflowService extends EventEmitter {
 
   /**
    * step 확인의 근거(basis): 그 시점까지의 CT 완료 Commit 내용. after: CT-X면 CT-001…CT-X, before: PR이면 모든 CT.
+   * before_commit: CT-X면 X 앞의 CT와 X의 현재 Claude 세션 (X는 아직 Commit 전이라 세션이 바뀌면 다시 확인한다).
    * 이후 CT, wf: 계획 Commit, 커밋하지 않은 에디터 변경, Push, 화면 상태는 근거에 들어가지 않는다.
    */
-  private async guideBasis(root: string, pkg: PackageDef, done: Map<string, DoneInfo>, upto: number): Promise<string> {
+  private async guideBasis(root: string, pkg: PackageDef, done: Map<string, DoneInfo>, step: GuideStep): Promise<string> {
+    const target = step.after ?? step.beforeCommit;
+    const idx = target ? pkg.tasks.findIndex((t) => t.id === target) : pkg.tasks.length - 1;
     const parts: string[] = [];
-    for (const t of pkg.tasks.slice(0, upto + 1)) {
+    for (const t of pkg.tasks.slice(0, step.beforeCommit ? idx : idx + 1)) {
       const d = done.get(t.id);
       parts.push(`${t.id}:${d ? await this.changeDigest(root, d.hash) : '-'}`);
     }
+    if (step.beforeCommit) parts.push(`session:${this.store.getSession(root, pkg.id, step.beforeCommit)?.sessionId ?? '-'}`);
     return crypto.createHash('sha1').update(parts.join('|')).digest('hex');
   }
 
@@ -1914,15 +1929,24 @@ export class WorkflowService extends EventEmitter {
     const allDone = pkg.tasks.length > 0 && pkg.tasks.every((t) => done.has(t.id));
     const out: GuideStepView[] = [];
     for (const step of pkg.editorGuide) {
-      const idx = step.after ? pkg.tasks.findIndex((t) => t.id === step.after) : pkg.tasks.length - 1;
-      const due = step.after ? done.has(step.after) : allDone;
+      const target = step.after ?? step.beforeCommit;
+      const idx = target ? pkg.tasks.findIndex((t) => t.id === target) : pkg.tasks.length - 1;
+      // before_commit: 앞선 CT가 모두 완료되고 대상 CT를 실행해 Commit 준비 중일 때. 대상 CT가 Commit되면 지나간 안내다.
+      const passed = !!step.beforeCommit && done.has(step.beforeCommit);
+      const due = step.after
+        ? done.has(step.after)
+        : step.beforeCommit
+          ? !passed && pkg.tasks.slice(0, idx).every((t) => done.has(t.id)) && !!this.store.getSession(root, pkg.id, step.beforeCommit)
+          : allDone;
       const rec = this.store.getGuide(root, pkg.id, step.id);
       let checked: number[] = [];
       let stale: string | undefined;
       if (rec && due) {
-        const basis = await this.guideBasis(root, pkg, done, idx);
+        const basis = await this.guideBasis(root, pkg, done, step);
         if (rec.stepHash !== step.hash) stale = '안내 내용이 바뀌어 다시 확인해야 해요.';
-        else if (rec.basis !== basis) stale = `관련 작업(${!step.after ? '모든 CT' : idx === 0 ? step.after : `${pkg.tasks[0].id}…${step.after}`})의 커밋 내용이 바뀌어 다시 확인해야 해요.`;
+        else if (rec.basis !== basis && step.beforeCommit) {
+          stale = `${idx > 0 ? `앞선 작업(${idx === 1 ? pkg.tasks[0].id : `${pkg.tasks[0].id}…${pkg.tasks[idx - 1].id}`})의 커밋 내용이나 ` : ''}${step.beforeCommit}의 Claude 실행 세션이 바뀌어 다시 확인해야 해요.`;
+        } else if (rec.basis !== basis) stale = `관련 작업(${!step.after ? '모든 CT' : idx === 0 ? step.after : `${pkg.tasks[0].id}…${step.after}`})의 커밋 내용이 바뀌어 다시 확인해야 해요.`;
         else checked = rec.checked;
       }
       const complete = due && step.items.every((_, i) => checked.includes(i));
@@ -1931,12 +1955,21 @@ export class WorkflowService extends EventEmitter {
         id: step.id,
         title: step.title,
         after: step.after,
+        beforeCommit: step.beforeCommit,
+        passed: passed || undefined,
         beforePr: step.beforePr,
         items: step.items.map((it, i) => ({ ...it, checked: checked.includes(i) })),
         due,
         complete,
         stale,
-        blocks: merged || !due || complete ? undefined : later.length ? `${later.join(', ')} 실행과 PR 생성` : 'PR 생성',
+        blocks:
+          merged || !due || complete
+            ? undefined
+            : step.beforeCommit
+              ? `${step.beforeCommit} Commit과 Push`
+              : later.length
+                ? `${later.join(', ')} 실행, Push와 PR 생성`
+                : 'Push와 PR 생성',
       });
     }
     return out;
@@ -1953,8 +1986,19 @@ export class WorkflowService extends EventEmitter {
     }
   }
 
+  /** before_commit: CT-X 안내 중 확인이 끝나지 않은 것 (X의 Commit만 막는다. 실행·수정 요청은 막지 않음) */
+  private pendingCommitGuide(ct: string, guide: GuideStepView[] | undefined): GuideStepView | undefined {
+    return guide?.find((st) => st.beforeCommit === ct && st.due && !st.complete);
+  }
+
+  /** 현재 확인 시점인 Editor Guide가 남아 있으면 어떤 Push 방식도 시작하지 않는다. */
+  private async pendingPushGuide(root: string, pkg: PackageDef): Promise<GuideStepView | undefined> {
+    const done = await deriveDone(root, pkg, this.wf!.project);
+    return (await this.guideView(root, pkg, done, false))?.find((st) => st.due && !st.complete);
+  }
+
   /** "에디터에서 할 일" 항목 확인 체크. 사람의 확인 기록일 뿐 빌드·검증·Commit·Push를 대신하거나 통과 처리하지 않는다. */
-  async checkGuide(wp: string, stepId: string, index: number, checked: boolean): Promise<void> {
+  async checkGuide(wp: string, stepId: string, index: number, checked: boolean): Promise<GuideCheckResult> {
     const root = this.requireRoot();
     this.reload();
     const pkg = this.pkgOf(wp);
@@ -1964,13 +2008,19 @@ export class WorkflowService extends EventEmitter {
     this.requireNotMerged(root, wp);
     const done = await deriveDone(root, pkg, this.wf!.project);
     const view = (await this.guideView(root, pkg, done, false))!.find((s) => s.id === stepId)!;
-    if (!view.due) throw new UserError(`아직 확인할 시점이 아니에요 (${step.after ? `${step.after} 커밋 완료 후` : '모든 CT 커밋 완료 후 PR 전'}).`);
-    const idx = step.after ? pkg.tasks.findIndex((t) => t.id === step.after) : pkg.tasks.length - 1;
-    const basis = await this.guideBasis(root, pkg, done, idx);
+    if (view.passed) throw new UserError(`${step.beforeCommit}가 이미 Commit돼 이 안내는 지나갔어요.`);
+    if (!view.due) {
+      const when = step.after ? `${step.after} 커밋 완료 후` : step.beforeCommit ? `${step.beforeCommit}를 실행해 Commit 준비 중일 때` : '모든 CT 커밋 완료 후 PR 전';
+      throw new UserError(`아직 확인할 시점이 아니에요 (${when}).`);
+    }
+    const basis = await this.guideBasis(root, pkg, done, step);
     const prev = this.store.getGuide(root, wp, stepId);
     const valid = prev && prev.stepHash === step.hash && prev.basis === basis ? prev.checked : [];
     const next = checked ? Array.from(new Set([...valid, index])).sort((a, b) => a - b) : valid.filter((i) => i !== index);
     this.store.setGuide(root, wp, stepId, { stepHash: step.hash, basis, checked: next, at: new Date().toISOString() });
+    // 저장한 기록으로 같은 규칙(안내 해시·근거 무효화 포함)을 다시 계산해 그 카드의 최신 상태를 돌려준다.
+    const after = (await this.guideView(root, pkg, done, false))!.find((s) => s.id === stepId)!;
+    return { step: after, completeChanged: after.complete !== view.complete };
   }
 
   // ───────────────────────── WP 완료 (PR Merge 확인) ─────────────────────────

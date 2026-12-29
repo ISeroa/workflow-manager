@@ -51,8 +51,8 @@ npm run e2e
 
 ```text
 typecheck: 통과
-e2e:guide: 41/41
-smoke:guide: 13/13
+e2e:guide: 74/74
+smoke:guide: 28/28
 미실행: 실제 Claude E2E, 실제 GitHub PR 생성
 한계: 캡처 환경 오류 원인 미확정
 ```

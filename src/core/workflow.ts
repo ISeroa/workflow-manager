@@ -173,6 +173,8 @@ export interface GuideStep {
   id: string;
   /** 이 CT의 커밋 완료 후 (after) */
   after?: string;
+  /** 이 CT의 Commit 준비 단계 (before_commit). 에디터에서 바꾼 에셋을 같은 CT Commit에 포함할 때 쓴다. */
+  beforeCommit?: string;
   /** PR 생성 전 (before: PR) */
   beforePr: boolean;
   title: string;
@@ -211,16 +213,20 @@ function readEditorGuide(dir: string, dirName: string, tasks: TaskDef[], errors:
       return;
     }
     const s = raw as Obj;
-    const bad = Object.keys(s).filter((k) => !['id', 'after', 'before', 'title', 'items'].includes(k));
-    if (bad.length) errors.push(`${where}: 알 수 없는 항목 ${bad.join(', ')} (after/before 철자를 확인하세요)`);
+    const bad = Object.keys(s).filter((k) => !['id', 'after', 'before', 'before_commit', 'title', 'items'].includes(k));
+    if (bad.length) errors.push(`${where}: 알 수 없는 항목 ${bad.join(', ')} (after/before/before_commit 철자를 확인하세요)`);
     const r = new Reader(where, errors);
     const id = r.str(s, 'id', true);
     if (id && seen.has(id)) errors.push(`${where}: id '${id}'가 중복됐어요.`);
     if (id) seen.add(id);
     const after = s.after === undefined || s.after === null ? '' : r.str(s, 'after', false);
     const beforeRaw = s.before === undefined || s.before === null ? '' : r.str(s, 'before', false);
-    if (!!after === !!beforeRaw) errors.push(`${where}: after: CT-ID 또는 before: PR 중 하나만 지정해야 해요.`);
+    const beforeCommit = s.before_commit === undefined || s.before_commit === null ? '' : r.str(s, 'before_commit', false);
+    if ([after, beforeRaw, beforeCommit].filter(Boolean).length !== 1) {
+      errors.push(`${where}: after: CT-ID, before_commit: CT-ID, before: PR 중 하나만 지정해야 해요.`);
+    }
     if (after && !ctIds.has(after)) errors.push(`${where}: after의 '${after}'는 이 WP에 없는 CT예요.`);
+    if (beforeCommit && !ctIds.has(beforeCommit)) errors.push(`${where}: before_commit의 '${beforeCommit}'는 이 WP에 없는 CT예요.`);
     if (beforeRaw && beforeRaw !== 'PR') errors.push(`${where}: before는 PR만 쓸 수 있어요 ('${beforeRaw}').`);
     const title = r.str(s, 'title', true);
     const items: GuideItem[] = [];
@@ -244,7 +250,8 @@ function readEditorGuide(dir: string, dirName: string, tasks: TaskDef[], errors:
           restartEditor: o.restart_editor === true,
         });
       });
-    const def = { id, after: after || undefined, beforePr: beforeRaw === 'PR', title, items };
+    // beforeCommit이 없으면 JSON에서 빠지므로 기존 after/before step의 해시(확인 기록)는 바뀌지 않는다.
+    const def = { id, after: after || undefined, beforeCommit: beforeCommit || undefined, beforePr: beforeRaw === 'PR', title, items };
     steps.push({ ...def, hash: crypto.createHash('sha1').update(JSON.stringify(def)).digest('hex') });
   });
   // 오류가 있으면 일부만 맞는 안내로 진행하지 않도록 단계는 그대로 두되, 오류 목록이 작업을 막는다.

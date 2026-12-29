@@ -861,7 +861,7 @@ export function App() {
   /** [에디터에서 할 일 보기]: 그 안내 카드가 있는 화면으로 이동해 카드를 펼친다. */
   const showGuide = (wp: string, st: GuideStepView) => {
     setExpanded((prev) => new Set(prev).add(wp));
-    setSel({ wp, ct: st.after ?? PACKAGE_SCOPE });
+    setSel({ wp, ct: st.after ?? st.beforeCommit ?? PACKAGE_SCOPE });
     setGuideOpen((prev) => ({ ...prev, [`${wp}/${st.id}`]: true }));
     setGuideFocus(`${wp}/${st.id}`);
   };
@@ -876,11 +876,53 @@ export function App() {
     return () => clearTimeout(t);
   }, [guideFocus, sel]);
 
+  /**
+   * 체크 저장 후 서비스가 다시 계산한 카드 상태. 이 상태를 받은 snapshot과 함께 두어, 새 snapshot을 읽으면 자동으로 버려진다.
+   * 카드 완료 여부가 그대로인 중간 체크에만 쓴다 (완료 여부가 바뀌면 전체 상태를 다시 읽는다).
+   */
+  const [guideLive, setGuideLive] = useState<{ snap: Snapshot | null; steps: Record<string, GuideStepView> }>({ snap: null, steps: {} });
+  // 저장을 기다리는 동안 다른 경로(PR 확인 등)로 snapshot이 바뀔 수 있어, 결과는 그때의 최신 snapshot에 묶는다.
+  const liveSteps = (wp: string, steps: GuideStepView[]) =>
+    guideLive.snap === snap ? steps.map((st) => guideLive.steps[`${wp}/${st.id}`] ?? st) : steps;
+
   const checkGuide = (wp: string, step: string, index: number, checked: boolean) =>
     act(async () => {
-      await call(window.wf.checkGuide(wp, step, index, checked), setError);
+      // 저장에 실패하면 화면 상태는 그대로 두고 오류만 보여 준다.
+      const r = await call(window.wf.checkGuide(wp, step, index, checked), setError);
+      if (!r) return;
+      if (!r.completeChanged) {
+        // 카드가 계속 미완료(또는 완료)인 중간 체크: 그 카드의 체크와 남은 항목 수만 서비스 결과로 바꾼다.
+        const base = snapRef.current;
+        setGuideLive((prev) => ({ snap: base, steps: { ...(prev.snap === base ? prev.steps : {}), [`${wp}/${step}`]: r.step } }));
+        return;
+      }
+      // 완료되거나 완료가 풀림: Commit·Push·PR 차단이 달라지므로 전체 상태를 한 번 다시 읽는다.
       await refresh();
+      const st = r.step;
+      // before_commit 안내를 마치면 에디터에서 저장한 에셋이 보이도록 Git 변경 목록을 바로 다시 읽는다.
+      const cur = reviewSel.current;
+      if (st.complete && st.beforeCommit && cur?.wp === wp && cur.ct === st.beforeCommit && snapRef.current) {
+        const c = await loadChanges(cur, snapRef.current.root);
+        if (c) {
+          const assets = c.files.filter((f) => isUnrealAsset(f.path)).length;
+          setNotice(`${step} 확인 완료. Git 변경 목록을 새로고침했어요 (.uasset/.umap ${assets}개 감지). 변경을 검토하고 Commit하세요.`);
+        }
+      }
     });
+
+  /** [변경 검토하고 Commit]: 기존 Commit 영역으로 이동한다 (Commit은 사람이 직접 승인). */
+  const goCommit = () => {
+    setCollapsed((prev) => {
+      if (!prev.has('diff')) return prev;
+      const next = new Set(prev);
+      next.delete('diff');
+      return next;
+    });
+    setTimeout(() => {
+      document.querySelector('[data-testid="commit-area"]')?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      (document.querySelector('[data-testid="subject"]') as HTMLInputElement | null)?.focus({ preventScroll: true });
+    }, 100);
+  };
 
   const copyText = async (text: string) => {
     if ((await call(window.wf.copyText(text), setError)) !== undefined) setNotice(`복사했어요: ${text}`);
@@ -891,7 +933,7 @@ export function App() {
     const steps = p.guide ?? [];
     if (ct === PACKAGE_SCOPE) return steps.filter((st) => st.beforePr || (st.due && !st.complete) || st.after === p.tasks[p.tasks.length - 1]?.id);
     const idx = p.tasks.findIndex((t) => t.id === ct);
-    return steps.filter((st) => st.after === ct || (!!st.after && st.due && !st.complete && p.tasks.findIndex((t) => t.id === st.after) < idx));
+    return steps.filter((st) => st.after === ct || st.beforeCommit === ct || (!!st.after && st.due && !st.complete && p.tasks.findIndex((t) => t.id === st.after) < idx));
   };
 
   /**
@@ -1324,6 +1366,7 @@ export function App() {
   const running = !!snap.running;
   const idle = !busy && !running && !snap.verifying && !snap.gitOp && activities.length === 0;
   const currentPkg = snap.packages.find((p) => p.isCurrentBranch);
+  const currentPushGuide = currentPkg?.guide?.find((st) => st.due && !st.complete);
   const rv = snap.remote;
   const manualItems = (isPrSel ? pr?.verify.items : task?.verify)?.filter((i) => i.kind === 'manual') ?? [];
   const manualOk = manualItems.every((i) => manualChecked.includes(i.name));
@@ -1390,7 +1433,12 @@ export function App() {
               </button>
             )}
             {(rv.ahead > 0 || rv.rewriteNeeded) && (
-              <button onClick={() => push(currentPkg.id)} disabled={!idle} title={`git push -u ${rv.remote} ${currentPkg.branch}`} data-testid="push-top">
+              <button
+                onClick={() => push(currentPkg.id)}
+                disabled={!idle || !!currentPushGuide}
+                title={currentPushGuide ? `에디터에서 할 일 ${currentPushGuide.id}을 먼저 확인하세요.` : `git push -u ${rv.remote} ${currentPkg.branch}`}
+                data-testid="push-top"
+              >
                 Push
               </button>
             )}
@@ -1567,7 +1615,7 @@ export function App() {
               guide={
                 <GuideCards
                   wp={pkg.id}
-                  steps={guideFor(pkg, PACKAGE_SCOPE)}
+                  steps={liveSteps(pkg.id, guideFor(pkg, PACKAGE_SCOPE))}
                   merged={pkg.merged}
                   open={guideOpen}
                   onToggle={(k, o) => setGuideOpen((prev) => ({ ...prev, [k]: o }))}
@@ -1599,13 +1647,15 @@ export function App() {
 
               <GuideCards
                 wp={pkg.id}
-                steps={guideFor(pkg, task.id)}
+                steps={liveSteps(pkg.id, guideFor(pkg, task.id))}
                 merged={pkg.merged}
                 open={guideOpen}
                 onToggle={(k, o) => setGuideOpen((prev) => ({ ...prev, [k]: o }))}
                 onCheck={(step, i, c) => checkGuide(pkg.id, step, i, c)}
                 onCopy={copyText}
                 busy={busy}
+                changes={task.state === 'review' ? changes : null}
+                onGoCommit={goCommit}
               />
 
               {task.lost && (
@@ -1645,7 +1695,15 @@ export function App() {
                         <span className="muted">· Push하지 않았어요{snap.mode === 'team' ? ' (team 모드는 Push 후 다음 작업 실행)' : ''}</span>
                         <span className="spacer" />
                         <span className="mono faint">git push -u {rv.remote} {pkg.branch}</span>
-                        <button className="primary" onClick={() => push(pkg.id)} disabled={!idle} data-testid="push">Push</button>
+                        <button
+                          className="primary"
+                          onClick={() => push(pkg.id)}
+                          disabled={!idle || (pkg.guide ?? []).some((st) => st.due && !st.complete)}
+                          title={(pkg.guide ?? []).some((st) => st.due && !st.complete) ? '에디터에서 할 일을 먼저 확인하세요.' : undefined}
+                          data-testid="push"
+                        >
+                          Push
+                        </button>
                       </>
                     ) : null}
                   </div>
@@ -2085,7 +2143,11 @@ const guideBlocking = (pkg: PackageView, ct: string) => {
 };
 
 /** "에디터에서 할 일" 수행 시점 문구 */
-const guideWhen = (st: GuideStepView) => (st.after ? `${st.after} 커밋 완료 후` : 'PR 생성 전');
+const guideWhen = (st: GuideStepView) => (st.after ? `${st.after} 커밋 완료 후` : st.beforeCommit ? `${st.beforeCommit} Commit 전` : 'PR 생성 전');
+
+/** Unreal 에셋·맵 파일 (before_commit 안내 카드에 감지 결과로 보여 줌) */
+const isUnrealAsset = (p: string) => /\.(uasset|umap)$/i.test(p);
+const FILE_STATUS_LABEL: Record<ChangedFile['status'], string> = { added: '추가', modified: '수정', deleted: '삭제', renamed: '이름 변경' };
 
 /**
  * "Unreal Editor에서 할 일" 카드. 사람이 계획 문서(editor-guide.yaml)에 쓴 안내를 보여 주고, 항목별로 확인 체크를 받는다.
@@ -2100,6 +2162,10 @@ function GuideCards(p: {
   onCheck: (step: string, index: number, checked: boolean) => void;
   onCopy: (text: string) => void;
   busy: boolean;
+  /** 이 CT의 현재 Git 변경 (before_commit 안내 카드에 에셋 감지 결과로 보여 줌) */
+  changes?: ChangesView | null;
+  /** [변경 검토하고 Commit]: 기존 Commit 영역으로 이동 */
+  onGoCommit?: () => void;
 }) {
   if (!p.steps.length) return null;
   return (
@@ -2107,8 +2173,10 @@ function GuideCards(p: {
       {p.steps.map((st) => {
         const key = `${p.wp}/${st.id}`;
         const left = st.items.filter((i) => !i.checked).length;
-        const isOpen = p.open[key] ?? (st.due && !st.complete);
-        const status = !st.due
+        const isOpen = p.open[key] ?? ((st.due && !st.complete) || (!!st.beforeCommit && st.due));
+        const status = st.passed
+          ? { cls: 'done', text: `✓ ${st.beforeCommit} Commit됨` }
+          : !st.due
           ? { cls: 'pending', text: `○ ${guideWhen(st)}에 확인` }
           : st.complete
             ? { cls: 'done', text: '✓ 확인 완료' }
@@ -2138,8 +2206,13 @@ function GuideCards(p: {
             {isOpen && (
               <div className="body">
                 {st.stale && <div className="warn-text" data-testid={`guide-stale-${st.id}`}>! {st.stale}</div>}
-                {st.blocks && !p.merged && <div className="warn-text">확인 전까지 {st.blocks}을(를) 막아요.</div>}
-                {!st.due && <div className="faint">{guideWhen(st)}에 확인할 수 있어요.</div>}
+                {st.blocks && !p.merged && <div className="warn-text">확인 전에는 진행할 수 없어요: {st.blocks}.</div>}
+                {st.passed && <div className="faint">{st.beforeCommit}가 Commit돼 더 확인할 필요가 없어요.</div>}
+                {!st.due && !st.passed && (
+                  <div className="faint">
+                    {st.beforeCommit ? `${st.beforeCommit}를 실행해 Commit 준비 단계가 되면 확인할 수 있어요.` : `${guideWhen(st)}에 확인할 수 있어요.`}
+                  </div>
+                )}
                 <ol className="guide-items">
                   {st.items.map((it, i) => (
                     <li key={i} data-testid={`guide-item-${st.id}-${i}`}>
@@ -2172,6 +2245,34 @@ function GuideCards(p: {
                     </li>
                   ))}
                 </ol>
+                {st.beforeCommit && st.due && p.changes && (
+                  <div className="guide-assets" data-testid={`guide-assets-${st.id}`}>
+                    <div className="muted">감지된 에셋 변경 (.uasset/.umap)</div>
+                    {p.changes.files.some((f) => isUnrealAsset(f.path)) ? (
+                      <ul>
+                        {p.changes.files
+                          .filter((f) => isUnrealAsset(f.path))
+                          .map((f) => (
+                            <li key={f.path} data-testid={`guide-asset-${f.path}`}>
+                              <span className="badge plain">{FILE_STATUS[f.status]} {FILE_STATUS_LABEL[f.status]}</span>{' '}
+                              <span className="mono">{f.origPath ? `${f.origPath} → ${f.path}` : f.path}</span>
+                              {f.category !== 'allowed' && !f.extraAllowed && <span className="warn-text"> · {CATEGORY_LABEL[f.category]}</span>}
+                            </li>
+                          ))}
+                      </ul>
+                    ) : (
+                      <div className="faint">아직 감지된 .uasset/.umap 변경이 없어요. 에디터에서 저장했는지 확인하세요.</div>
+                    )}
+                  </div>
+                )}
+                {st.beforeCommit && st.complete && p.changes && p.onGoCommit && (
+                  <div className="row">
+                    <button className="primary" onClick={p.onGoCommit} data-testid={`guide-go-commit-${st.id}`}>
+                      변경 검토하고 Commit
+                    </button>
+                    <span className="faint">자동으로 Commit하지 않아요. 바이너리·보호 경로 확인 체크도 그대로 필요해요.</span>
+                  </div>
+                )}
                 <div className="faint">체크는 사람의 확인 기록이에요. 빌드·검증·Commit·Push를 대신하지 않고, 보호 경로 정책도 그대로예요.</div>
               </div>
             )}
@@ -2779,14 +2880,15 @@ function NextBar(p: {
   else if (p.isPr) {
     if (p.pr?.existing?.state === 'OPEN') text = `PR #${p.pr.existing.number}이 열려 있어요. Merge는 GitHub에서 직접 하세요.`;
     else if (!pkg.allDone) text = '모든 작업을 Commit해야 PR을 만들 수 있어요.';
+    else if (!pkg.merged && (pkg.guide ?? []).some((st) => st.due && !st.complete)) {
+      const st = (pkg.guide ?? []).find((x) => x.due && !x.complete)!;
+      text = `에디터에서 할 일 ${st.id} "${st.title}"을 확인해야 Push와 PR 생성을 진행할 수 있어요.`;
+    }
     else if (rv?.ahead || rv?.rewriteNeeded) {
       text = rv.rewriteNeeded ? 'Rebase로 이력이 바뀌었어요. 이력 덮어쓰기 Push가 필요해요.' : `Push하지 않은 Commit이 ${rv.ahead}개 있어요.`;
       button = <button className="primary" onClick={() => p.onPush(pkg.id)} disabled={!p.idle} data-testid="push-next">Push</button>;
     } else if (p.pr && !p.pr.verify.passed) text = '통합 검증을 실행하세요.';
-    else if (!pkg.merged && (pkg.guide ?? []).some((st) => st.due && !st.complete)) {
-      const st = (pkg.guide ?? []).find((x) => x.due && !x.complete)!;
-      text = `에디터에서 할 일 ${st.id} "${st.title}"을 확인해야 PR을 만들 수 있어요.`;
-    } else if (p.pr && p.pr.blockers.length) text = 'PR을 만들 수 없는 이유를 해결하세요.';
+    else if (p.pr && p.pr.blockers.length) text = 'PR을 만들 수 없는 이유를 해결하세요.';
     else if (!p.manualOk) text = '사람이 확인할 항목을 체크하세요.';
     else if (!p.prTitleOk) text = 'PR 제목이 이 저장소 규칙에 맞지 않아요. 제목 아래 안내를 보고 고치세요.';
     else text = 'PR을 만들 준비가 됐어요. 자동 Merge는 하지 않아요.';

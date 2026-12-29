@@ -335,11 +335,14 @@ export interface GuideItemView {
 export interface GuideStepView {
   id: string;
   title: string;
-  /** after: 이 CT 커밋 완료 후 / beforePr: PR 생성 전 */
+  /** after: 이 CT 커밋 완료 후 / beforeCommit: 이 CT Commit 준비 단계 / beforePr: PR 생성 전 */
   after?: string;
+  beforeCommit?: string;
+  /** beforeCommit 대상 CT가 이미 Commit돼 더 확인할 필요가 없음 */
+  passed?: boolean;
   beforePr: boolean;
   items: GuideItemView[];
-  /** 확인할 시점이 됐는지 (after CT 커밋 완료, 또는 PR 전: 모든 CT 커밋 완료) */
+  /** 확인할 시점이 됐는지 (after CT 커밋 완료, beforeCommit: 앞선 CT 완료 + 대상 CT를 실행해 Commit 준비 중, 또는 PR 전: 모든 CT 커밋 완료) */
   due: boolean;
   /** 모든 항목 확인 완료 */
   complete: boolean;
@@ -347,6 +350,15 @@ export interface GuideStepView {
   stale?: string;
   /** due && !complete일 때 막는 것 (예: CT-003 실행, PR 생성) */
   blocks?: string;
+}
+
+/**
+ * 확인 체크를 저장한 뒤 서비스가 다시 계산한 그 카드의 상태.
+ * completeChanged면 카드 완료 여부가 바뀌어 Commit·Push·PR 차단이 달라지므로 화면은 전체 상태를 다시 읽는다.
+ */
+export interface GuideCheckResult {
+  step: GuideStepView;
+  completeChanged: boolean;
 }
 
 /** 상단 [브랜치 변경]에서 보여 줄 로컬 브랜치와 전환 차단 사유 */
@@ -634,7 +646,7 @@ export interface WfApi {
   saveSelection(sel: { wp?: string; ct?: string } | null): Promise<IpcResult<null>>;
   saveView(view: ViewState): Promise<IpcResult<null>>;
   /** "에디터에서 할 일" 항목 확인 체크 (사람의 확인 기록일 뿐 다른 단계를 통과 처리하지 않음) */
-  checkGuide(wp: string, step: string, index: number, checked: boolean): Promise<IpcResult<null>>;
+  checkGuide(wp: string, step: string, index: number, checked: boolean): Promise<IpcResult<GuideCheckResult>>;
   /** 텍스트를 클립보드에 복사 (대상 경로 복사) */
   copyText(text: string): Promise<IpcResult<null>>;
   /** 연결된 PR 상태를 GitHub에서 다시 확인한다 (중복 호출은 하나로 합친다) */

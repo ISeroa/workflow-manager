@@ -157,27 +157,42 @@ async function main() {
   write(repo, 'src/strings.ts', 'export function shout(s: string) {\n  return s.toUpperCase() + "!";\n}\n');
   commitCt(repo, 'CT-001', '뺄셈 함수와 문자열 유틸 추가');
 
-  // ── CT-001 커밋 후: E01 표시·후속 CT 차단, CT-001 Push는 가능 ──
+  // ── CT-001 커밋 후: E01 표시·후속 CT와 Push 차단 ──
   snap = await svc.snapshot();
   gd = snap.packages[0].guide!;
-  check('CT-001 커밋 완료 → E01 확인할 시점 + CT-002 실행·PR 차단 표시', gd[0].due && !gd[0].complete && gd[0].blocks === 'CT-002 실행과 PR 생성', gd[0].blocks);
+  check('CT-001 커밋 완료 → E01 확인할 시점 + CT-002 실행·Push·PR 차단 표시', gd[0].due && !gd[0].complete && gd[0].blocks === 'CT-002 실행, Push와 PR 생성', gd[0].blocks);
   await expectError('E01 미확인 → CT-002 실행 차단 (서비스)', () => svc.start(WP, 'CT-002'), /에디터에서 할 일 E01 .*CT-001 커밋 후.*CT-002를 진행할 수 있어요/);
   await expectError('E01 미확인 → CT-002 수정 요청 차단', () => svc.revise(WP, 'CT-002', { text: 'x', attachFailureLog: false, allowPaths: [] }), /에디터에서 할 일 E01/);
   await expectError('E01 미확인 → CT-002 Commit 차단', () => svc.commit(WP, 'CT-002', { reviewed: '', subject: '', approveOutOfScope: false, approveProtected: false, ackBinary: false, manualChecked: [] }), /에디터에서 할 일 E01/);
-  await svc.push(WP);
-  check('선행 CT(CT-001)의 Push는 막지 않음', g(repo, 'ls-remote', '--heads', 'origin', 'feat/wp-t3st-math-utils').length > 0);
+  await expectError('E01 미확인 → Push 차단 (서비스)', () => svc.push(WP), /에디터에서 할 일 E01 .*Push할 수 있어요/);
+  const blockedPush = await svc.pushPlan(WP);
+  check('E01 미확인 → Push 계획도 원격 작업 전에 차단', blockedPush.mode === 'blocked' && blockedPush.reasons.some((r) => r.includes('E01')), blockedPush.reasons.join(' / '));
 
   // 일부만 확인 → 여전히 차단, 모두 확인 → 진행
-  await svc.checkGuide(WP, 'E01', 0, true);
+  let cr = await svc.checkGuide(WP, 'E01', 0, true);
+  check('중간 체크 반환: 그 카드의 체크·남은 항목만 바뀌고 완료 여부 변화 없음 (전체 갱신 불필요)', !cr.completeChanged && cr.step.id === 'E01' && cr.step.items[0].checked && !cr.step.items[1].checked && !cr.step.complete && cr.step.blocks === 'CT-002 실행, Push와 PR 생성', JSON.stringify(cr));
+  cr = await svc.checkGuide(WP, 'E01', 0, false);
+  check('중간 체크 해제 반환: 미완료 유지 (completeChanged 없음)', !cr.completeChanged && !cr.step.items[0].checked && !cr.step.complete);
+  cr = await svc.checkGuide(WP, 'E01', 0, true);
+  // 모든 항목을 마치기 전에 앱을 닫았다 열어도 저장된 체크가 복원된다
+  snap = await new WorkflowService(new LocalStore(store)).openRepo(repo);
+  check('중간 체크 후 앱 재실행 → 저장된 체크 복원', snap.packages[0].guide![0].items[0].checked && !snap.packages[0].guide![0].items[1].checked && !snap.packages[0].guide![0].complete);
   snap = await svc.snapshot();
   check('일부 확인: 미확인 1개 남아 차단 유지', snap.packages[0].guide![0].items[0].checked && !snap.packages[0].guide![0].complete);
   await expectError('일부 확인 상태에서도 CT-002 차단', () => svc.start(WP, 'CT-002'), /E01/);
   // 무관한 변경: 화면 저장·새로고침·커밋하지 않은 에셋 변경은 확인을 무효화하지 않는다
-  await svc.checkGuide(WP, 'E01', 1, true);
+  cr = await svc.checkGuide(WP, 'E01', 1, true);
+  check('마지막 항목 체크 반환: 완료로 바뀜 (completeChanged, 차단 해제)', cr.completeChanged && cr.step.complete && !cr.step.blocks, JSON.stringify(cr));
+  cr = await svc.checkGuide(WP, 'E01', 1, false);
+  check('완료 카드 체크 해제 반환: 미완료로 바뀜 (completeChanged, 차단 다시 표시)', cr.completeChanged && !cr.step.complete && cr.step.blocks === 'CT-002 실행, Push와 PR 생성', JSON.stringify(cr));
+  await expectError('완료 취소 후 서비스 Push 차단 다시 적용', () => svc.push(WP), /에디터에서 할 일 E01/);
+  cr = await svc.checkGuide(WP, 'E01', 1, true);
   write(repo, 'Content/LB/Character/BP_MeleeMonster.uasset', 'binary-ish');
   snap = await svc.snapshot();
   check('모두 확인 → E01 완료 (에셋 작업 변경이 있어도 즉시 무효화 안 됨)', snap.packages[0].guide![0].complete);
   fs.rmSync(path.join(repo, 'Content'), { recursive: true, force: true });
+  await svc.push(WP);
+  check('E01 확인 완료 → Push 가능', g(repo, 'ls-remote', '--heads', 'origin', 'feat/wp-t3st-math-utils').length > 0);
 
   // ── 재실행 후 확인 기록 복원 ──
   svc = new WorkflowService(new LocalStore(store));
@@ -193,16 +208,17 @@ async function main() {
   await svc.openRepo(repo);
   write(repo, 'docs/README.md', '# 테스트 저장소\n\n- add(1, 2)\n- sub(3, 1)\n- shout("hi")\n');
   commitCt(repo, 'CT-002', 'README에 사용법 추가');
-  await svc.push(WP);
   let vw = waitVerify(svc);
   await svc.verify(WP, PACKAGE_SCOPE);
   await vw;
 
-  // ── PR 전: E02 표시·PR 차단 ──
+  // ── PR 전: E02 표시·Push·PR 차단 ──
   let pv = await svc.prView(WP);
   check('PR 전 E02 미확인 → PR 생성 차단 (서비스)', !pv.ready && pv.blockers.some((b) => /에디터에서 할 일 E02 .*PR 생성 전.*PR을 만들 수 있어요/.test(b)), pv.blockers.join(' / '));
+  await expectError('PR 전 E02 미확인 → Push 차단', () => svc.push(WP), /에디터에서 할 일 E02 .*Push할 수 있어요/);
   await expectError('E02 미확인 → createPr 거부', () => svc.createPr(WP, { title: pv.title, body: pv.body, draft: false, manualChecked: [MANUAL_PR] }), /E02/);
   await svc.checkGuide(WP, 'E02', 0, true);
+  await svc.push(WP);
   pv = await svc.prView(WP);
   check('E02 확인 → PR 준비 완료', pv.ready, pv.blockers.join(' / '));
 
@@ -295,7 +311,111 @@ async function main() {
     const plan = await sv.rebasePlan(WP);
     const rr = await sv.rebaseStart(WP, { headHash: plan.headHash, baseHash: plan.baseHash });
     const gd2 = (await sv.snapshot()).packages[0].guide![0];
-    check('[Rebase] 앱 Rebase 후 E01 재확인 필요 (CT-002 다시 차단)', rr.status === 'done' && gd2.due && !gd2.complete && gd2.blocks === 'CT-002 실행과 PR 생성', `${rr.status} ${gd2.blocks}`);
+    check('[Rebase] 앱 Rebase 후 E01 재확인 필요 (CT-002·Push 다시 차단)', rr.status === 'done' && gd2.due && !gd2.complete && gd2.blocks === 'CT-002 실행, Push와 PR 생성', `${rr.status} ${gd2.blocks}`);
+  }
+
+  // ── before_commit: CT-ID — 에디터 에셋 변경을 같은 CT로 Commit ──
+  {
+    const r3 = path.join(projectRoot, '.sandbox', 'guide-before-commit');
+    execFileSync('node', [path.join(projectRoot, 'scripts', 'make-test-repo.mjs'), r3, '--force'], { stdio: 'ignore' });
+    const GUIDE_BC = `steps:
+  - id: E01
+    before_commit: CT-001
+    title: 에셋 저장
+    items:
+      - target: /Game/LB/Data/DA_Test
+        action: 값 입력 후 Save
+        expected: DA_Test.uasset이 변경 목록에 표시됨
+      - action: 맵 저장
+        expected: L_Test.umap이 변경 목록에 표시됨
+  - id: E02
+    before: PR
+    title: 최종 PIE 확인
+    items:
+      - action: PIE 실행
+        expected: 정상 동작
+`;
+    write(r3, `.workflow/changes/${WP}/editor-guide.yaml`, GUIDE_BC);
+    const sv = new WorkflowService(new LocalStore(path.join(tmp, 'store-bc')));
+    await sv.openRepo(r3);
+    await sv.startPackage(WP);
+    await sv.push(WP);
+    let gb = (await sv.snapshot()).packages[0].guide!;
+    check('[before_commit] 파싱: E01 beforeCommit=CT-001, 실행 전에는 확인 시점 아님', gb[0].beforeCommit === 'CT-001' && !gb[0].after && !gb[0].beforePr && !gb[0].due && !gb[0].blocks && !gb[0].passed);
+    await expectError('[before_commit] 실행 전에는 체크 불가', () => sv.checkGuide(WP, 'E01', 0, true), /아직 확인할 시점이 아니에요 \(CT-001를 실행해 Commit 준비 중일 때\)/);
+    const rn = waitRun(sv);
+    await sv.start(WP, 'CT-001'); // 미확인 before_commit은 실행을 막지 않는다
+    await rn;
+    gb = (await sv.snapshot()).packages[0].guide!;
+    check('[before_commit] CT-001 Commit 준비 단계 → E01 표시 + CT-001 Commit·Push 차단', gb[0].due && !gb[0].complete && gb[0].blocks === 'CT-001 Commit과 Push', gb[0].blocks);
+    // 에디터에서 저장한 에셋 (바이너리, CT allow 밖)
+    fs.mkdirSync(path.join(r3, 'Content', 'LB', 'Data'), { recursive: true });
+    fs.writeFileSync(path.join(r3, 'Content', 'LB', 'Data', 'DA_Test.uasset'), Buffer.from([0, 1, 2, 3, 0, 255]));
+    fs.writeFileSync(path.join(r3, 'Content', 'LB', 'L_Test.umap'), Buffer.from([0, 9, 8, 7]));
+    const vb = waitVerify(sv);
+    await sv.verify(WP, 'CT-001');
+    await vb;
+    let cv = await sv.changes(WP, 'CT-001');
+    check('[before_commit] 변경 검토 화면 blockers에 E01 표시', cv.blockers.some((b) => /에디터에서 할 일 E01 .*CT-001 Commit 전.*CT-001를 Commit할 수 있어요/.test(b)), cv.blockers.join(' / '));
+    const fullReq = { reviewed: cv.fingerprint, subject: '', approveOutOfScope: true, approveProtected: true, ackBinary: true, manualChecked: ['함수 이름이 작업 정의와 같다'] };
+    await expectError('[before_commit] 미확인 → service commit() 차단 (모든 승인 체크가 있어도)', () => sv.commit(WP, 'CT-001', fullReq), /에디터에서 할 일 E01/);
+    await expectError('[before_commit] 미확인 → 다음 CT 실행도 불가 (앞선 CT 미완료)', () => sv.start(WP, 'CT-002'), /CT-001/);
+    await sv.checkGuide(WP, 'E01', 0, true);
+    await expectError('[before_commit] 일부 확인 → 여전히 commit() 차단', () => sv.commit(WP, 'CT-001', fullReq), /E01/);
+    const bcr = await sv.checkGuide(WP, 'E01', 1, true);
+    check('[before_commit] 마지막 체크 반환: completeChanged + beforeCommit=CT-001 (화면이 변경 목록을 다시 읽는 조건)', bcr.completeChanged && bcr.step.complete && bcr.step.beforeCommit === 'CT-001', JSON.stringify(bcr));
+    const bcv = await sv.changes(WP, 'CT-001');
+    check('[before_commit] 마지막 체크 직후 변경 목록에 새로 저장한 .uasset/.umap 감지', ['Content/LB/Data/DA_Test.uasset', 'Content/LB/L_Test.umap'].every((p) => bcv.files.some((f) => f.path === p)), bcv.files.map((f) => f.path).join(', '));
+    gb = (await sv.snapshot()).packages[0].guide!;
+    check('[before_commit] 모두 확인 → E01 완료, 차단 해제', gb[0].complete && !gb[0].blocks);
+    // 세션이 바뀌면(새 실행) 확인 기록을 다시 요구한다
+    const svStore = (sv as unknown as { store: LocalStore }).store;
+    const sess = svStore.getSession(r3, WP, 'CT-001')!;
+    svStore.setSession(r3, WP, 'CT-001', { ...sess, sessionId: `${sess.sessionId}-new` });
+    gb = (await sv.snapshot()).packages[0].guide!;
+    check('[before_commit] Claude 세션이 바뀌면 재확인 필요', !gb[0].complete && /Claude 실행 세션이 바뀌어/.test(gb[0].stale ?? ''), gb[0].stale);
+    svStore.setSession(r3, WP, 'CT-001', sess);
+    // 안내 내용 변경도 재확인 (계획 파일은 되돌린다)
+    const gfBc = path.join(r3, '.workflow', 'changes', WP, 'editor-guide.yaml');
+    fs.writeFileSync(gfBc, GUIDE_BC.replace('title: 에셋 저장', 'title: 에셋 저장 (수정)'));
+    gb = (await sv.snapshot()).packages[0].guide!;
+    check('[before_commit] 안내 내용 변경 → 재확인 필요', !gb[0].complete && /안내 내용이 바뀌어/.test(gb[0].stale ?? ''), gb[0].stale);
+    g(r3, 'checkout', '--', `.workflow/changes/${WP}/editor-guide.yaml`);
+    gb = (await sv.snapshot()).packages[0].guide!;
+    check('[before_commit] 안내 원복 → 확인 기록 다시 유효', gb[0].complete);
+    cv = await sv.changes(WP, 'CT-001');
+    const assets = cv.files.filter((f) => /\.(uasset|umap)$/.test(f.path));
+    check(
+      '[before_commit] 변경 목록에 .uasset/.umap 경로·상태 감지 (바이너리 확인 필요)',
+      assets.length === 2 && assets.every((f) => f.binary && f.status === 'added') && cv.needsBinaryAck && !cv.blockers.some((b) => b.includes('E01')),
+      assets.map((f) => `${f.status}:${f.path}`).join(', ') + ' / ' + cv.blockers.join(' / '),
+    );
+    await expectError('[before_commit] 확인 완료여도 ackBinary 검사 유지', () => sv.commit(WP, 'CT-001', { ...fullReq, ackBinary: false }), /바이너리 파일을 직접 확인/);
+    await expectError('[before_commit] 확인 완료여도 범위 밖 승인 검사 유지', () => sv.commit(WP, 'CT-001', { ...fullReq, approveOutOfScope: false }), /범위 밖 변경을 승인/);
+    const { hash } = await sv.commit(WP, 'CT-001', fullReq);
+    const files = g(r3, 'show', '--name-only', '--format=', hash).split('\n');
+    check(
+      '[before_commit] 에셋이 같은 CT-001 Commit에 포함 (trailer 유지)',
+      files.includes('Content/LB/Data/DA_Test.uasset') && files.includes('Content/LB/L_Test.umap') && files.includes('src/math.ts') && g(r3, 'log', '-1', '--format=%(trailers:key=Workflow-Task,valueonly)') === 'CT-001',
+      files.join(', '),
+    );
+    const sn = await sv.snapshot();
+    gb = sn.packages[0].guide!;
+    check('[before_commit] CT-001 Commit 후 E01은 지나간 안내 (미확인 표시·차단 없음)', !!gb[0].passed && !gb[0].due && !gb[0].blocks && sn.packages[0].tasks[0].state === 'done');
+    await expectError('[before_commit] 지나간 안내는 체크 불가', () => sv.checkGuide(WP, 'E01', 0, false), /이미 Commit돼/);
+    check('[before_commit] before: PR 안내는 그대로 (아직 시점 아님)', !gb[1].due && gb[1].beforePr);
+
+    // 검증 오류
+    const bad = (name: string, text: string, re: RegExp) => {
+      fs.writeFileSync(gfBc, text);
+      const errs = loadWorkflow(r3).errors;
+      check(name, errs.some((e) => re.test(e)), errs.join(' / '));
+    };
+    bad('[before_commit] 존재하지 않는 CT 참조', GUIDE_BC.replace('before_commit: CT-001', 'before_commit: CT-009'), /before_commit의 'CT-009'는 이 WP에 없는 CT예요/);
+    bad('[before_commit] after와 같이 지정 → 중복 오류', GUIDE_BC.replace('before_commit: CT-001', 'before_commit: CT-001\n    after: CT-001'), /after: CT-ID, before_commit: CT-ID, before: PR 중 하나만/);
+    bad('[before_commit] before: PR과 같이 지정 → 중복 오류', GUIDE_BC.replace('before_commit: CT-001', 'before_commit: CT-001\n    before: PR'), /하나만 지정해야 해요/);
+    bad('[before_commit] 철자 오류(before_comit)는 알 수 없는 항목', GUIDE_BC.replace('before_commit: CT-001', 'before_comit: CT-001'), /알 수 없는 항목 before_comit/);
+    g(r3, 'checkout', '--', `.workflow/changes/${WP}/editor-guide.yaml`);
   }
 
   const failed = results.filter((x) => !x.ok);

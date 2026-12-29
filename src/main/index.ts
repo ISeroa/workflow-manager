@@ -140,7 +140,7 @@ function registerIpc() {
   handle('wf:prView', (_e, wp: string) => wrap(() => service.prView(wp)));
   handle('wf:checkPrs', () => wrap(() => service.checkPrs()));
   handle('wf:checkGuide', (_e, wp: string, step: string, index: number, checked: boolean) =>
-    wrap(async () => (await service.checkGuide(String(wp), String(step), Number(index), checked === true), null)),
+    wrap(() => service.checkGuide(String(wp), String(step), Number(index), checked === true)),
   );
   handle('wf:copyText', (_e, text: string) => wrap(() => (clipboard.writeText(String(text)), null)));
   handle('wf:createPr', (_e, wp: string, req: PrRequest) => wrap(() => service.createPr(wp, req)));

@@ -42,7 +42,7 @@ Push, PR 생성 또는 작업 트리 유사성만으로 완료를 추정하지 �
 └─ changes/
    └─ WP-7K3M/
       ├─ package.yaml
-      ├─ editor-guide.yaml       # 선택
+      ├─ editor-guide.yaml       # Unreal 대상 WP에 필수
       └─ tasks/
          ├─ CT-001.yaml
          └─ CT-002.yaml
@@ -108,18 +108,25 @@ verify:
 
 ## Editor Guide
 
-`editor-guide.yaml`은 CT 사이의 에디터 설정과 PIE 절차를 기록한다.
+`editor-guide.yaml`은 CT 사이의 에디터 설정과 PIE 절차를 기록한다. Unreal 대상 저장소의 모든 새 WP에 필수로 작성하고, [기본 템플릿](templates/editor-guide.yaml)을 WP 내용에 맞게 구체화한다.
 
 ```yaml
 steps:
   - id: E01
-    after: CT-002
+    before_commit: CT-002
     title: 공격 에셋 연결
     items:
       - target: /Game/LB/Character/BP_MeleeMonster
         action: 공격 Ability와 Data Asset 연결
         expected: 필요한 참조가 지정되어 있음
   - id: E02
+    before_commit: CT-003
+    title: 공격 Data Asset 값 저장
+    items:
+      - target: /Game/LB/Data/DA_MeleeAttack
+        action: 새 피해 계수 필드에 값을 입력하고 Save
+        expected: DA_MeleeAttack.uasset이 Git 변경 목록에 표시됨
+  - id: E03
     before: PR
     title: 최종 PIE 확인
     items:
@@ -128,8 +135,26 @@ steps:
 ```
 
 - `after: CT-ID`는 해당 CT Commit 뒤, `before: PR`은 PR 생성 전에 확인한다.
+- `before_commit: CT-ID`는 앞선 CT가 모두 완료되고 해당 CT를 실행해 Commit 준비 단계(검토 중)일 때 확인한다. 에디터에서 바꾼 에셋을 같은 CT Commit에 포함할 때 쓴다.
+  - 모두 확인하기 전에는 UI와 서비스 모두 해당 CT의 Commit을 막는다. 실행·추가 작업은 막지 않는다.
+  - 마지막 항목을 확인하면 앱이 Git 변경 목록을 다시 읽고, 감지한 `.uasset`/`.umap` 경로와 상태를 카드에 보여 준다.
+  - `변경 검토하고 Commit`은 기존 Commit 영역으로 이동할 뿐 자동 Commit하지 않는다. 바이너리 확인(`ackBinary`), 보호 경로 확인, 범위 밖 승인, 검증 통과 조건은 그대로다.
+  - 에셋 저장으로 작업 트리가 바뀌면 기존 검증 결과는 오래된 것으로 처리되므로 검증을 다시 실행해야 Commit할 수 있다.
+  - 확인 기록은 앞선 CT의 Commit 내용과 해당 CT의 Claude 실행 세션에 묶인다. 해당 CT가 Commit되면 지나간 안내로 표시한다.
+- 한 step에는 `after`, `before_commit`, `before` 중 정확히 하나만 쓴다. 중복이나 없는 CT 참조는 `.workflow` 오류다.
+- 현재 확인 시점이 된 Editor Guide가 남아 있으면 일반 Push와 이력 덮어쓰기 Push를 모두 차단한다. 기본 순서는 `Claude 실행 → 에디터 작업 → 재검증 → Commit → Push`다.
+- 에셋·맵·Blueprint·Data Asset처럼 Git 변경이 생기는 작업은 `before_commit`에 두고, `after`는 해당 CT Commit 뒤 변경 없이 확인하는 절차에만 사용한다.
+- 모든 WP에 `before: PR` 최종 Editor/PIE 확인 step을 하나 이상 둔다.
+- 에셋·Blueprint·Data Asset·Project Settings 연결처럼 저장 결과가 Git 변경으로 남는 절차는 관련 CT의 `before_commit: CT-ID` step으로 작성한다.
+- item은 `target`, `action`, `expected`를 구체적으로 작성하고, 에디터 재시작이 필요하면 `restart_editor: true`를 쓴다.
+- 확정되지 않은 에셋 경로나 절차를 추측해 작성하지 않는다. WP 계획을 확정한 뒤 placeholder 없이 Commit한다.
 - 미확인 단계는 뒤 CT 또는 PR 생성을 차단한다.
 - 체크는 사람의 확인 기록일 뿐 다른 검증·Commit을 대신하지 않는다.
+- 각 항목의 체크·해제는 서비스가 검증한 뒤 즉시 저장한다. 모든 항목을 마치기 전에 앱을 닫아도 저장된 체크가 복원된다.
+  - 서비스는 저장 후 같은 무효화 규칙으로 그 카드의 최신 상태와 완료 여부 변화(`completeChanged`)를 돌려준다.
+  - 카드 완료 여부가 그대로인 중간 체크는 전체 상태를 다시 읽지 않고 그 카드의 체크와 남은 항목 수만 갱신한다.
+  - 마지막 항목을 체크해 완료되거나 완료된 카드의 체크를 해제하면 전체 상태를 한 번 다시 읽어 Commit·Push·PR 차단을 반영한다.
+  - 저장에 실패하면 화면 상태를 바꾸지 않고 오류를 표시한다.
 - `verify.manual`과 같은 내용을 중복 작성하지 않는다.
 - step 내용, 관련 CT 내용 또는 앱 Rebase가 바뀌면 확인 기록을 무효화한다.
 - 안내 원문은 Claude 실행·추가 작업 프롬프트에 넣지 않는다.
