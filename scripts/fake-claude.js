@@ -5,14 +5,19 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
+// FAKE_CLAUDE_AUTH_FILE: 이 파일 내용으로 로그인 상태를 흉내 낸다 (파일이 없으면 로그인됨).
+//   logged-out: auth status 미로그인 + 실행도 인증 오류 / expired: auth status는 로그인됨이지만 실행은 인증 오류
 const args = process.argv.slice(2);
+const authMode = process.env.FAKE_CLAUDE_AUTH_FILE && fs.existsSync(process.env.FAKE_CLAUDE_AUTH_FILE) ? fs.readFileSync(process.env.FAKE_CLAUDE_AUTH_FILE, 'utf8').trim() : 'ok';
 // 환경 점검(runDoctor) 명령: stdin을 기다리지 않고 바로 끝낸다.
 if (args[0] === '--version') {
   process.stdout.write('0.0.0-fake (Claude Code)\n');
   return;
 }
 if (args[0] === 'auth' && args[1] === 'status') {
-  process.stdout.write(JSON.stringify({ loggedIn: true, email: 'fake@example.invalid' }) + '\n');
+  const loggedIn = authMode !== 'logged-out';
+  process.stdout.write(JSON.stringify(loggedIn ? { loggedIn, email: 'fake@example.invalid' } : { loggedIn }) + '\n');
+  process.exitCode = loggedIn ? 0 : 1;
   return;
 }
 const sessionId = args[args.indexOf(args.includes('--resume') ? '--resume' : '--session-id') + 1];
@@ -28,6 +33,12 @@ process.stdin.on('end', async () => {
   if (process.env.FAKE_CLAUDE_PROMPT_LOG) fs.appendFileSync(process.env.FAKE_CLAUDE_PROMPT_LOG, JSON.stringify({ args, prompt }) + '\n');
   if (process.env.FAKE_CLAUDE_SLOW_IF && prompt.includes(process.env.FAKE_CLAUDE_SLOW_IF)) delay = Number(process.env.FAKE_CLAUDE_SLOW_MS ?? delay);
   out({ type: 'system', subtype: 'init', model: 'fake-claude', session_id: sessionId });
+  if (authMode === 'logged-out' || authMode === 'expired') {
+    // 인증 실패: 파일을 건드리지 않고 오류 결과로 끝난다.
+    out({ type: 'result', subtype: 'success', is_error: true, result: 'Invalid API key · Please run /login', num_turns: 0, total_cost_usd: 0, permission_denials: [] });
+    process.exitCode = 1;
+    return;
+  }
   // 테스트 저장소(make-test-repo.mjs) 기준 동작. 실제 Claude처럼 허용 경로 밖 편집은 거부(denial)로 보고한다.
   const files = {};
   const denials = [];

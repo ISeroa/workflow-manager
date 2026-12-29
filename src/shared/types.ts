@@ -184,6 +184,9 @@ export interface CheckResult {
 /** 검증 대상: CT id 또는 Work Package 통합 검증 */
 export const PACKAGE_SCOPE = 'PR';
 
+/** Claude 미로그인으로 실행을 막을 때의 오류 문구 시작. 화면은 이 문구로 환경 점검을 연다. */
+export const CLAUDE_LOGIN_REQUIRED = 'Claude에 로그인되어 있지 않아 실행하지 않았어요.';
+
 export interface VerifyView {
   items: VerifyItemView[];
   results?: CheckResult[];
@@ -226,7 +229,16 @@ export interface TaskView {
   lost?: { hash: string; origHead: string };
   /** 완료 Commit이 원격 작업 브랜치에 있는지 (원격 브랜치가 없으면 undefined) */
   pushed?: boolean;
-  session?: { sessionId: string; runs: number; lastOutcome?: RunOutcome; extraAllow: string[] };
+  session?: {
+    sessionId: string;
+    runs: number;
+    lastOutcome?: RunOutcome;
+    extraAllow: string[];
+    /** 실패한 세션 기록이 남아 있을 때만: [새 세션으로 다시 실행] 가능 여부. blockers가 비어 있으면 가능 (서비스가 실행 직전에 다시 검사) */
+    retry?: { blockers: string[] };
+    /** 이 CT에서 보관된 이전 세션 수 */
+    archived?: number;
+  };
 }
 
 export interface RemoteView {
@@ -539,6 +551,8 @@ export interface WfApi {
   switchBranch(name: string): Promise<IpcResult<{ message: string }>>;
   commitPlan(wp: string): Promise<IpcResult<{ hash: string }>>;
   start(wp: string, ct: string): Promise<IpcResult<null>>;
+  /** 실패한 세션을 보관하고 새 세션으로 다시 실행. expectedSessionId: 화면에서 본 세션 (그 사이 바뀌면 거부) */
+  restart(wp: string, ct: string, expectedSessionId: string): Promise<IpcResult<null>>;
   revise(wp: string, ct: string, req: ReviseRequest): Promise<IpcResult<null>>;
   cancel(): Promise<IpcResult<null>>;
   changes(wp: string, ct: string): Promise<IpcResult<ChangesView>>;

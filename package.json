@@ -21,6 +21,7 @@
     "e2e:complete": "npm run build:main && node out/build/scripts/e2e-complete.js",
     "e2e:prtitle": "npm run build:main && node out/build/scripts/e2e-prtitle.js",
     "e2e:guide": "npm run build:main && node out/build/scripts/e2e-guide.js",
+    "e2e:retry": "npm run build:main && node out/build/scripts/e2e-retry.js",
     "e2e:isolation": "npm run build:main && node out/build/scripts/e2e-isolation.js",
     "smoke:rebase": "npm run build && node scripts/smoke-rebase.mjs",
     "smoke:view": "npm run build && node scripts/smoke-view.mjs",

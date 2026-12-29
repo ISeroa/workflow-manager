@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import type { DoctorCheck } from '../shared/types.js';
-import { claudeCommand, resolveClaudeExe } from './claude.js';
+import { claudeAuthStatus, claudeCommand, resolveClaudeExe } from './claude.js';
 import { gh, resolveGh } from './gh.js';
 import { git } from './git.js';
 import { personalClaudeExe, personalGhExe, personalUeRoot } from './personal.js';
@@ -91,16 +91,8 @@ export async function runDoctor(repoRoot?: string): Promise<DoctorCheck[]> {
       pathKind: 'claude',
       pathCustom: personalClaudeExe(),
     });
-    const a = await runClaude(['auth', 'status']);
-    let loggedIn = false;
-    let who = '';
-    try {
-      const j = JSON.parse(a.stdout);
-      loggedIn = !!j.loggedIn;
-      who = j.email ?? j.authMethod ?? '';
-    } catch {
-      loggedIn = a.code === 0;
-    }
+    // CT 실행 전 확인(WorkflowService.start)과 같은 판정을 쓴다.
+    const { loggedIn, who } = await claudeAuthStatus(claudeExe);
     add(
       loggedIn
         ? { name: 'Claude 로그인', status: 'ok', detail: who || '로그인됨' }

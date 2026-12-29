@@ -9,6 +9,7 @@ const api: WfApi = {
   switchBranch: (name) => ipcRenderer.invoke('wf:switchBranch', name),
   commitPlan: (wp) => ipcRenderer.invoke('wf:commitPlan', wp),
   start: (wp, ct) => ipcRenderer.invoke('wf:start', wp, ct),
+  restart: (wp, ct, expected) => ipcRenderer.invoke('wf:restart', wp, ct, expected),
   revise: (wp, ct, req) => ipcRenderer.invoke('wf:revise', wp, ct, req),
   cancel: () => ipcRenderer.invoke('wf:cancel'),
   changes: (wp, ct) => ipcRenderer.invoke('wf:changes', wp, ct),

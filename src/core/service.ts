@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  CLAUDE_LOGIN_REQUIRED,
   PACKAGE_SCOPE,
   type Activity,
   type ActivityKind,
@@ -33,7 +34,7 @@ import {
   type VerifyEventMessage,
   type VerifyView,
 } from '../shared/types.js';
-import { ClaudeRun, resolveClaudeExe } from './claude.js';
+import { ClaudeRun, claudeAuthStatus, resolveClaudeExe } from './claude.js';
 import { findPr, gh, githubRepoFromUrl, listPrsForHead, resolveGh, viewPr, type PrDetail } from './gh.js';
 import { pickLinked, toPrView, withDetail } from './prlink.js';
 import { currentBranch, git, gitOk, headHash, refExists, status, type StatusEntry } from './git.js';
@@ -42,7 +43,7 @@ import { buildRevisePrompt, buildTaskPrompt, SYSTEM_RULES } from './prompt.js';
 import { baseTrailerDone, deriveDone, resolveBaseRef, trailerCommits, TRAILER_PACKAGE, TRAILER_TASK, type DoneInfo } from './status.js';
 import { checkPrTitle, suggestPrTitle } from '../shared/prtitle.js';
 import { anchorMergedInto, backupBranchName, resolveParentRef } from './stack.js';
-import { LocalStore, type ParentPrRecord, type PrLinkRecord, type StackRecord } from './store.js';
+import { LocalStore, type ParentPrRecord, type PrLinkRecord, type SessionRecord, type StackRecord } from './store.js';
 import { commitsIn, gitOpState, isAncestor, patchEquivalent, pushWithLease, revParse, runRebase } from './rebase.js';
 import { detectUnreal } from './unreal.js';
 import { treeFingerprint, VerifyRun } from './verify.js';
@@ -127,6 +128,8 @@ export class WorkflowService extends EventEmitter {
   private actEmittedAt = 0;
   /** 진행 중인 Git 변경 작업 (Commit·Push·Rebase 등). 동시에 하나만 허용한다. */
   private gitBusy?: string;
+  /** Claude 실행 직전 검사(로그인 확인 등) 중 */
+  private preparing = false;
 
   // 이번 실행에서 받은 CT별 Claude 실행 로그. 여러 창이 같은 내용을 보도록 메인 프로세스에 둔다.
   private runLogs = new Map<string, RunEventMessage[]>();
@@ -184,6 +187,7 @@ export class WorkflowService extends EventEmitter {
 
   private busy(): string | null {
     if (this.active) return 'Claude가 실행 중이에요.';
+    if (this.preparing) return 'Claude 실행을 준비 중이에요.';
     if (this.verifying) return '검증이 실행 중이에요.';
     if (this.gitBusy) return `${this.gitBusy}이에요.`;
     return null;
@@ -330,7 +334,15 @@ export class WorkflowService extends EventEmitter {
           inBase: d?.inBase || undefined,
           lost: lost.get(t.id),
           session: rec
-            ? { sessionId: rec.sessionId, runs: rec.runs, lastOutcome: rec.lastOutcome, extraAllow: rec.extraAllow ?? [] }
+            ? {
+                sessionId: rec.sessionId,
+                runs: rec.runs,
+                lastOutcome: rec.lastOutcome,
+                extraAllow: rec.extraAllow ?? [],
+                // 실패(또는 끝나지 못한) 실행 기록만 새 세션 재실행 대상. 실행 중이면 해당 없음.
+                retry: state === 'review' && rec.lastOutcome !== 'success' ? { blockers: this.retryBlockers(rec, branch, head, entries.map((e) => e.path)) } : undefined,
+                archived: this.store.archivedSessions(root, pkg.id, t.id).length || undefined,
+              }
             : undefined,
         };
       });
@@ -740,10 +752,42 @@ export class WorkflowService extends EventEmitter {
 
   // ───────────────────────── Claude 실행 ─────────────────────────
 
-  /** CT 실행. 새 Claude 세션을 만든다. */
-  async start(wp: string, ct: string): Promise<void> {
-    const root = this.requireRoot();
+  /**
+   * Claude 실행 준비(로그인 확인 등 비동기 검사)가 겹치지 않게 한다.
+   * 준비 중에는 busy()로 다른 실행·Git 작업도 막는다.
+   */
+  private async prepareRun<T>(fn: () => Promise<T>): Promise<T> {
     this.requireIdle();
+    this.preparing = true;
+    try {
+      return await fn();
+    } finally {
+      this.preparing = false;
+    }
+  }
+
+  /** 실행 직전 `claude auth status` 확인. 미로그인이면 세션 기록을 만들기 전에 막는다. */
+  private async requireClaudeLogin() {
+    if (!this.claudeExe) throw new UserError(this.claudeError ?? 'Claude Code를 찾지 못했어요. 환경 점검을 확인하세요.');
+    const a = await claudeAuthStatus(this.claudeExe);
+    if (!a.loggedIn) {
+      throw new UserError(`${CLAUDE_LOGIN_REQUIRED} 실행 기록도 남기지 않았어요. [환경 점검]에서 Claude 로그인한 뒤 다시 실행하세요.${a.error ? ` (${a.error.split('\n')[0]})` : ''}`);
+    }
+  }
+
+  /** [새 세션으로 다시 실행]을 막는 이유. 작업 트리가 깨끗하고 실행할 때의 브랜치·HEAD 그대로여야 한다. */
+  private retryBlockers(rec: SessionRecord, branch: string, head: string, dirty: string[]): string[] {
+    const b: string[] = [];
+    if (dirty.length) {
+      b.push(`작업 트리에 변경이 ${dirty.length}개 있어요 (${dirty.slice(0, 3).join(', ')}${dirty.length > 3 ? ' 등' : ''}). 앱은 변경을 지우지 않아요. 검토·정리한 뒤 다시 실행하세요.`);
+    }
+    if (branch !== rec.branch) b.push(`실행할 때 브랜치(${rec.branch})와 지금 브랜치(${branch})가 달라요.`);
+    if (head !== rec.startHead) b.push(`실행 이후 HEAD가 바뀌었어요 (${rec.startHead.slice(0, 7)} → ${head.slice(0, 7)}).`);
+    return b;
+  }
+
+  /** 실행(start·restart) 공통 검사. 통과하면 화면과 같은 최신 상태를 돌려준다. */
+  private async runPreflight(root: string, wp: string, ct: string) {
     await this.requireNoGitOp(root);
     const snap = await this.snapshot();
     const { pkg, task } = this.find(wp, ct);
@@ -765,16 +809,56 @@ export class WorkflowService extends EventEmitter {
     if (snap.mode === 'team' && rv?.hasRemote && rv.ahead > 0) {
       throw new UserError(`Push하지 않은 Commit이 ${rv.ahead}개 있어요. team 모드에서는 Push한 뒤 다음 작업을 실행해요.`);
     }
+    return { snap, pkg, task };
+  }
 
-    const sessionId = crypto.randomUUID();
-    this.store.setSession(root, wp, ct, { sessionId, branch: snap.branch, startHead: snap.head, runs: 0, extraAllow: [] });
-    this.launch(root, pkg, task, sessionId, false, buildTaskPrompt(pkg, task));
+  /** CT 실행. 새 Claude 세션을 만든다. 로그인 확인을 통과한 뒤에만 세션 기록을 남긴다. */
+  async start(wp: string, ct: string): Promise<void> {
+    const root = this.requireRoot();
+    await this.prepareRun(async () => {
+      const { snap, pkg, task } = await this.runPreflight(root, wp, ct);
+      // 기존 기록을 덮어쓰지 않는다. 실패한 기록은 [새 세션으로 다시 실행]으로만 보관 후 다시 시작한다.
+      if (this.store.getSession(root, wp, ct)) {
+        throw new UserError(`${ct}에 이전 실행 기록이 있어요. [수정 요청]으로 이어가거나, 실패한 실행이면 [새 세션으로 다시 실행]을 쓰세요.`);
+      }
+      await this.requireClaudeLogin();
+      const sessionId = crypto.randomUUID();
+      this.store.setSession(root, wp, ct, { sessionId, branch: snap.branch, startHead: snap.head, runs: 0, extraAllow: [] });
+      this.launch(root, pkg, task, sessionId, false, buildTaskPrompt(pkg, task));
+    });
+  }
+
+  /**
+   * 실패한 세션 기록을 보관(archivedSessions)하고 새 세션으로 다시 실행한다. 이전 세션 기록과 로그 파일은 지우지 않는다.
+   * 조건: 마지막 실행이 성공이 아님, CT 미완료, 작업 트리 깨끗함, 실행할 때의 브랜치·HEAD 그대로, Claude 로그인.
+   */
+  async restart(wp: string, ct: string, expectedSessionId: string): Promise<void> {
+    const root = this.requireRoot();
+    await this.prepareRun(async () => {
+      const rec = this.store.getSession(root, wp, ct);
+      if (!rec) throw new UserError(`${ct}에 다시 실행할 실행 기록이 없어요. [Claude 실행]을 쓰세요.`);
+      if (rec.sessionId !== expectedSessionId) throw new UserError('확인한 이후 실행 기록이 바뀌었어요. 화면을 새로 고친 뒤 다시 시도하세요.');
+      if (rec.lastOutcome === 'success') throw new UserError(`${ct}의 마지막 실행은 성공했어요. 변경을 검토하거나 [수정 요청]을 쓰세요.`);
+      const [branch, head, entries] = await Promise.all([currentBranch(root), headHash(root), status(root)]);
+      const blockers = this.retryBlockers(rec, branch, head, entries.map((e) => e.path));
+      if (blockers.length) throw new UserError(`새 세션으로 다시 실행할 수 없어요. ${blockers.join(' ')}`);
+      // 미완료(done 아님)·앞선 CT 완료·Rebase/Merge/에디터 안내 등은 처음 실행과 같은 조건으로 검사한다.
+      const { snap, pkg, task } = await this.runPreflight(root, wp, ct);
+      await this.requireClaudeLogin();
+      this.store.archiveSession(root, wp, ct, `retry: ${rec.lastOutcome ?? 'unfinished'} 세션을 새 세션으로 다시 실행`);
+      const sessionId = crypto.randomUUID();
+      this.store.setSession(root, wp, ct, { sessionId, branch: snap.branch, startHead: snap.head, runs: 0, extraAllow: [] });
+      this.launch(root, pkg, task, sessionId, false, buildTaskPrompt(pkg, task));
+    });
   }
 
   /** 같은 세션으로 수정 요청 */
   async revise(wp: string, ct: string, req: ReviseRequest): Promise<void> {
     const root = this.requireRoot();
-    this.requireIdle();
+    await this.prepareRun(() => this.reviseRun(root, wp, ct, req));
+  }
+
+  private async reviseRun(root: string, wp: string, ct: string, req: ReviseRequest): Promise<void> {
     await this.requireNoGitOp(root);
     this.reload();
     const { pkg, task } = this.find(wp, ct);
@@ -787,6 +871,8 @@ export class WorkflowService extends EventEmitter {
     if (branch !== rec.branch || head !== rec.startHead) {
       throw new UserError('실행 이후 브랜치나 HEAD가 바뀌어 같은 세션으로 이어갈 수 없어요.');
     }
+    // 허용 경로 기록 등 아무것도 바꾸기 전에 로그인부터 확인한다.
+    await this.requireClaudeLogin();
 
     const parts: string[] = [];
     const allowPaths = req.allowPaths.map(normalizePath).filter(Boolean);

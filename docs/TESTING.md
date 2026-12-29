@@ -18,6 +18,7 @@
 | WP 완료/PR Merge | `e2e:complete` | `smoke:complete` |
 | PR 제목 | `e2e:prtitle` | `smoke:prtitle` |
 | Editor Guide | `e2e:guide` | `smoke:guide` |
+| Claude 인증 실패·새 세션 재실행 | `e2e:retry` |  |
 | 설정 저장·복원 |  | `smoke:settings` |
 | 배지·Viewer·브랜치 변경 |  | `smoke:view` |
 | 복구 안내 |  | `smoke:recovery` |

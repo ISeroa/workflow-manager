@@ -64,6 +64,21 @@ export function resolveClaudeExe(): string {
   throw new Error('claude 실행 파일을 찾지 못했어요. Claude Code를 설치하거나 WF_CLAUDE_EXE 환경 변수를 설정하세요.');
 }
 
+/** `claude auth status` 결과. JSON을 읽지 못하면 종료 코드로 판단한다. 실제 작업(유료 호출)은 하지 않는다. */
+export function claudeAuthStatus(exe: string, timeoutMs = 20_000): Promise<{ loggedIn: boolean; who: string; error?: string }> {
+  const cmd = claudeCommand(exe, ['auth', 'status']);
+  return new Promise((resolve) => {
+    execFile(cmd.file, cmd.args, { encoding: 'utf8', windowsHide: true, timeout: timeoutMs, env: cmd.env }, (err, stdout, stderr) => {
+      try {
+        const j = JSON.parse(stdout);
+        resolve({ loggedIn: !!j.loggedIn, who: j.email ?? j.authMethod ?? '' });
+      } catch {
+        resolve({ loggedIn: !err, who: '', error: err ? (stderr || err.message).trim() : undefined });
+      }
+    });
+  });
+}
+
 export interface ClaudeRunOptions {
   exe: string;
   cwd: string;

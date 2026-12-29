@@ -117,6 +117,7 @@ function registerIpc() {
   handle('wf:switchBranch', (_e, name: string) => wrap(() => service.switchBranch(String(name))));
   handle('wf:commitPlan', (_e, wp: string) => wrap(() => service.commitPlan(wp)));
   handle('wf:start', (_e, wp: string, ct: string) => wrap(async () => (await service.start(wp, ct), null)));
+  handle('wf:restart', (_e, wp: string, ct: string, expected: string) => wrap(async () => (await service.restart(wp, ct, String(expected)), null)));
   handle('wf:revise', (_e, wp: string, ct: string, req: ReviseRequest) => wrap(async () => (await service.revise(wp, ct, req), null)));
   handle('wf:cancel', () => wrap(() => (service.cancel(), null)));
   handle('wf:changes', (_e, wp: string, ct: string) => wrap(() => service.changes(wp, ct)));

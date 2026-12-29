@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CLAUDE_LOGIN_REQUIRED,
   FONT_LIMITS,
   PACKAGE_SCOPE,
   type Activity,
@@ -1056,14 +1057,38 @@ export function App() {
         delete n[selKey];
         return n;
       });
-      await call(window.wf.start(sel.wp, sel.ct), setError);
+      await call(window.wf.start(sel.wp, sel.ct), runError);
+      await refresh();
+    });
+
+  // 미로그인으로 실행이 막히면 환경 점검을 열어 Claude 로그인 항목을 보여 준다.
+  const runError = (m: string) => {
+    setError(m);
+    if (m.startsWith(CLAUDE_LOGIN_REQUIRED)) {
+      setDoctorOpen(true);
+      runDoctor();
+    }
+  };
+
+  // 실패한 세션은 보관하고 새 세션으로 다시 실행한다. 이전 로그는 화면에도 남겨 두고 새 세션 로그를 이어 붙인다.
+  const restart = (sessionId: string) =>
+    sel &&
+    act(async () => {
+      setLastCommit(null);
+      setNotice(null);
+      setLive((prev) => {
+        const n = { ...prev };
+        delete n[selKey];
+        return n;
+      });
+      if ((await call(window.wf.restart(sel.wp, sel.ct, sessionId), runError)) !== undefined) setNotice('이전 세션은 보관하고 새 세션으로 다시 실행했어요.');
       await refresh();
     });
 
   const revise = (allowPaths: string[] = []) =>
     sel &&
     act(async () => {
-      const r = await call(window.wf.revise(sel.wp, sel.ct, { text: allowPaths.length ? '' : reviseText, attachFailureLog: !allowPaths.length && attachLog, allowPaths }), setError);
+      const r = await call(window.wf.revise(sel.wp, sel.ct, { text: allowPaths.length ? '' : reviseText, attachFailureLog: !allowPaths.length && attachLog, allowPaths }), runError);
       if (r !== undefined && !allowPaths.length) {
         setReviseText('');
         setAttachLog(false);
@@ -1731,6 +1756,7 @@ export function App() {
         onStartPackage={startPackage}
         onPush={push}
         onRun={run}
+        onRestart={restart}
         onCommit={commit}
         onCreatePr={createPr}
       />
@@ -2533,6 +2559,7 @@ function NextBar(p: {
   onStartPackage: (wp: string) => void;
   onPush: (wp: string) => void;
   onRun: () => void;
+  onRestart: (sessionId: string) => void;
   onCommit: () => void;
   onCreatePr: () => void;
 }) {
@@ -2613,16 +2640,35 @@ function NextBar(p: {
     );
   } else if (task.state === 'review') {
     const c = p.changes;
-    if (p.lastDone && p.lastDone.outcome !== 'success') text = `Claude 실행이 ${OUTCOME_LABEL[p.lastDone.outcome]} 상태로 끝났어요. 변경을 검토하거나 수정 요청하세요.`;
+    const s = task.session;
+    const retry = s?.retry;
+    if (retry && !retry.blockers.length) {
+      // 실패한 기록만 남고 변경이 없는 경우(인증 실패 등): 수정 요청(resume)으로는 복구되지 않을 수 있어 새 세션 재실행을 안내한다.
+      const how = s!.lastOutcome ? `${OUTCOME_LABEL[s!.lastOutcome]} 상태로 끝났어요` : '끝나지 못했어요';
+      text = `Claude 실행이 ${how}. 로그인 문제였다면 환경 점검에서 로그인한 뒤 [새 세션으로 다시 실행]하세요. 이전 세션과 로그는 보관돼요.`;
+    } else if (p.lastDone && p.lastDone.outcome !== 'success') text = `Claude 실행이 ${OUTCOME_LABEL[p.lastDone.outcome]} 상태로 끝났어요. 변경을 검토하거나 수정 요청하세요.`;
     else if (c && c.blockers.length) text = c.blockers[0];
     else if (c && c.protectedFiles.length) text = '보호 경로 변경이 직접 작업한 것인지 확인하고 체크하세요.';
     else if (c && c.needsOutOfScopeApproval) text = '범위 밖 변경을 확인하고 승인하세요.';
     else if (!p.manualOk) text = '사람이 확인할 항목을 체크하세요.';
     else text = '변경과 검증 결과를 검토한 뒤 Commit을 승인하세요.';
     button = (
-      <button className="primary" onClick={p.onCommit} disabled={p.commitDisabled} data-testid="commit">
-        Commit 승인
-      </button>
+      <>
+        {retry && (
+          <button
+            className={retry.blockers.length ? undefined : 'primary'}
+            onClick={() => p.onRestart(s!.sessionId)}
+            disabled={!p.idle || retry.blockers.length > 0}
+            title={retry.blockers.join('\n') || '실패한 세션을 보관하고 새 Claude 세션으로 처음부터 다시 실행해요.'}
+            data-testid="restart"
+          >
+            새 세션으로 다시 실행
+          </button>
+        )}
+        <button className={retry ? undefined : 'primary'} onClick={p.onCommit} disabled={p.commitDisabled} data-testid="commit">
+          Commit 승인
+        </button>
+      </>
     );
   }
 

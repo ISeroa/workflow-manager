@@ -385,6 +385,23 @@ export class LocalStore {
     return n;
   }
 
+  /** CT 하나의 세션을 보관으로 옮긴다 (로그 파일은 세션 id별이라 그대로 남는다). */
+  archiveSession(root: string, wp: string, ct: string, reason: string): ArchivedSession | undefined {
+    const r = this.repo(root);
+    const rec = r.sessions[`${wp}/${ct}`];
+    if (!rec) return undefined;
+    const archived: ArchivedSession = { ...rec, wp, ct, archivedAt: new Date().toISOString(), reason };
+    (r.archivedSessions ??= []).push(archived);
+    delete r.sessions[`${wp}/${ct}`];
+    this.save();
+    return archived;
+  }
+
+  /** 보관한 세션 목록 (테스트·화면 확인용) */
+  archivedSessions(root: string, wp?: string, ct?: string): ArchivedSession[] {
+    return (this.data.repos[repoKey(root)]?.archivedSessions ?? []).filter((a) => (!wp || a.wp === wp) && (!ct || a.ct === ct));
+  }
+
   getVerify(root: string, wp: string, scope: string): VerifyRecord | undefined {
     return this.repo(root).verify?.[`${wp}/${scope}`];
   }
