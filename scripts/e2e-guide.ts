@@ -163,7 +163,7 @@ async function main() {
   check('CT-001 커밋 완료 → E01 확인할 시점 + CT-002 실행·PR 차단 표시', gd[0].due && !gd[0].complete && gd[0].blocks === 'CT-002 실행과 PR 생성', gd[0].blocks);
   await expectError('E01 미확인 → CT-002 실행 차단 (서비스)', () => svc.start(WP, 'CT-002'), /에디터에서 할 일 E01 .*CT-001 커밋 후.*CT-002를 진행할 수 있어요/);
   await expectError('E01 미확인 → CT-002 수정 요청 차단', () => svc.revise(WP, 'CT-002', { text: 'x', attachFailureLog: false, allowPaths: [] }), /에디터에서 할 일 E01/);
-  await expectError('E01 미확인 → CT-002 Commit 차단', () => svc.commit(WP, 'CT-002', { subject: '', approveOutOfScope: false, approveProtected: false, ackBinary: false, manualChecked: [] }), /에디터에서 할 일 E01/);
+  await expectError('E01 미확인 → CT-002 Commit 차단', () => svc.commit(WP, 'CT-002', { reviewed: '', subject: '', approveOutOfScope: false, approveProtected: false, ackBinary: false, manualChecked: [] }), /에디터에서 할 일 E01/);
   await svc.push(WP);
   check('선행 CT(CT-001)의 Push는 막지 않음', g(repo, 'ls-remote', '--heads', 'origin', 'feat/wp-t3st-math-utils').length > 0);
 

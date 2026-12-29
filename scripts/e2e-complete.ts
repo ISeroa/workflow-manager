@@ -153,7 +153,7 @@ async function main() {
   p = snap.packages[0];
   check('MERGED 확인 → WP 완료 + 완료 WP 목록', p.merged && p.pr?.state === 'merged' && snap.completed.length === 1 && snap.completed[0].pr.mergedAt === '2026-10-21T02:00:00Z');
   await expectError('완료 WP는 CT 실행 차단', () => svc.start(WP, 'CT-001'), /Merge돼 완료된 WP/);
-  await expectError('완료 WP는 Commit 차단', () => svc.commit(WP, 'CT-001', { subject: '', approveOutOfScope: false, approveProtected: false, ackBinary: false, manualChecked: [] }), /Merge돼 완료된 WP/);
+  await expectError('완료 WP는 Commit 차단', () => svc.commit(WP, 'CT-001', { reviewed: '', subject: '', approveOutOfScope: false, approveProtected: false, ackBinary: false, manualChecked: [] }), /Merge돼 완료된 WP/);
   check('완료 WP는 Rebase 계획 차단', (await svc.rebasePlan(WP)).blockers.some((x) => x.includes('Merge돼 완료된 WP')));
   check('완료 WP는 PR 생성 차단', (await svc.prView(WP)).blockers.some((x) => x.includes('Merge돼 완료된 WP')));
 

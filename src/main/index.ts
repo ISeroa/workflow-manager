@@ -16,6 +16,7 @@ import { runCompleteSmoke } from './smoke-complete.js';
 import { runRecoverySmoke } from './smoke-recovery.js';
 import { runPrTitleSmoke } from './smoke-prtitle.js';
 import { runGuideSmoke } from './smoke-guide.js';
+import { runFollowupSmoke } from './smoke-followup.js';
 
 // 스모크 테스트로 켜졌으면 테스트 모드: 실제(유료) Claude·로그인을 쓰지 않는다 (WF_CLAUDE_EXE에 fake가 없으면 실패).
 if (process.argv.some((a) => a.startsWith('--smoke'))) process.env.WF_TEST = '1';
@@ -153,6 +154,7 @@ function registerIpc() {
   );
   // 한 번만 보여 줄 알림은 본창만 가져간다 (별도 창이 알림을 가로채지 않게).
   handle('wf:runLog', (_e, wp: string, ct: string) => wrap(() => service.runLog(String(wp), String(ct))));
+  handle('wf:conversation', (_e, wp: string, ct: string) => wrap(() => service.conversation(String(wp), String(ct))));
   handle('wf:openViewer', (_e, kind: ViewerKind, wp: string, ct: string) => wrap(() => (openViewer(kind, String(wp), String(ct)), null)));
   handle('wf:settings', (e) => wrap(() => currentSettings(e.sender === win?.webContents)));
   handle('wf:setTheme', (_e, theme: ThemeChoice) =>
@@ -298,7 +300,7 @@ function confirmCloseWithWork(w: BrowserWindow): boolean {
     type: 'warning',
     title: 'Workflow Manager',
     message: '실행 중인 작업이 있어요. 앱을 닫으면 작업을 중단해요.',
-    detail: `${lines}\n\n중단해도 Claude 세션 기록과 로그는 남고, 다음에 변경을 검토하거나 수정 요청할 수 있어요.`,
+    detail: `${lines}\n\n중단해도 Claude 세션 기록과 로그는 남고, 다음에 변경을 검토하거나 추가 작업을 지시할 수 있어요.`,
     buttons: ['계속 실행 (닫지 않음)', '중단하고 닫기'],
     defaultId: 0,
     cancelId: 0,
@@ -340,6 +342,7 @@ app.whenReady().then(async () => {
   if (process.argv.includes('--smoke-recovery')) runRecoverySmoke(win!, service);
   if (process.argv.includes('--smoke-prtitle')) runPrTitleSmoke(win!, service);
   if (process.argv.includes('--smoke-guide')) runGuideSmoke(win!, service);
+  if (process.argv.includes('--smoke-followup')) runFollowupSmoke(win!, service);
 });
 
 app.on('window-all-closed', () => app.quit());

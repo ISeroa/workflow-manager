@@ -22,6 +22,7 @@
     "e2e:prtitle": "npm run build:main && node out/build/scripts/e2e-prtitle.js",
     "e2e:guide": "npm run build:main && node out/build/scripts/e2e-guide.js",
     "e2e:retry": "npm run build:main && node out/build/scripts/e2e-retry.js",
+    "e2e:followup": "npm run build:main && node out/build/scripts/e2e-followup.js",
     "e2e:isolation": "npm run build:main && node out/build/scripts/e2e-isolation.js",
     "smoke:rebase": "npm run build && node scripts/smoke-rebase.mjs",
     "smoke:view": "npm run build && node scripts/smoke-view.mjs",
@@ -29,7 +30,8 @@
     "smoke:complete": "npm run build && node scripts/smoke-complete.mjs",
     "smoke:recovery": "npm run build && node scripts/smoke-recovery.mjs",
     "smoke:prtitle": "npm run build && node scripts/smoke-prtitle.mjs",
-    "smoke:guide": "npm run build && node scripts/smoke-guide.mjs"
+    "smoke:guide": "npm run build && node scripts/smoke-guide.mjs",
+    "smoke:followup": "npm run build && node scripts/smoke-followup.mjs"
   },
   "dependencies": {
     "picomatch": "^4.0.7",

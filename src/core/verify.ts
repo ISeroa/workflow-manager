@@ -4,28 +4,82 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CheckResult, VerifyEvent } from '../shared/types.js';
-import { git, gitOk, headHash, status } from './git.js';
+import { gitOk, headHash, status, type StatusEntry } from './git.js';
 import type { VerifyItem } from './workflow.js';
 
 const TAIL_CHARS = 12_000;
 
-/** 작업 트리 상태 지문. 검증 결과가 지금 상태에 대한 것인지 판단하는 데 쓴다. */
-export async function treeFingerprint(root: string): Promise<string> {
-  const h = crypto.createHash('sha1');
-  h.update(await headHash(root));
-  const entries = await status(root);
-  h.update(JSON.stringify(entries));
-  const diff = await git(root, ['diff', 'HEAD', '--binary', '--no-ext-diff']);
-  h.update(diff.stdout);
-  for (const e of entries.filter((x) => x.x === '?')) {
-    try {
-      h.update(e.path);
-      h.update(fs.readFileSync(path.join(root, e.path)));
-    } catch {
-      h.update('(unreadable)');
-    }
+/** 파일별 내용 해시. 크기·수정·변경 시각이 같으면 다시 읽지 않는다 (큰 에셋을 포커스마다 읽지 않기 위해). */
+const hashCache = new Map<string, { stamp: string; hash: string }>();
+
+const statStamp = (st: fs.BigIntStats) => `${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`;
+
+async function contentHash(root: string, rel: string): Promise<string> {
+  const abs = path.join(root, rel);
+  let st: fs.BigIntStats;
+  try {
+    st = await fs.promises.lstat(abs, { bigint: true });
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' ? 'absent' : `unreadable:${code}`;
   }
-  return h.digest('hex');
+  if (st.isSymbolicLink()) return `link:${await fs.promises.readlink(abs).catch(() => '')}`;
+  // 하위 저장소(submodule 등)는 가리키는 Commit으로 비교한다.
+  if (st.isDirectory()) return `dir:${await headHash(abs)}`;
+  const stamp = statStamp(st);
+  const hit = hashCache.get(abs);
+  if (hit?.stamp === stamp) return hit.hash;
+  try {
+    const h = crypto.createHash('sha1');
+    for await (const chunk of fs.createReadStream(abs)) h.update(chunk as Buffer);
+    const hash = h.digest('hex');
+    // 읽는 도중 바뀌었으면 다음에 다시 읽도록 캐시하지 않는다.
+    if (statStamp(await fs.promises.lstat(abs, { bigint: true })) === stamp) hashCache.set(abs, { stamp, hash });
+    return hash;
+  } catch (e) {
+    // 다른 프로그램이 잠근 파일: 크기나 시각이 바뀌면 다른 상태로 본다.
+    return `unreadable:${(e as NodeJS.ErrnoException).code}:${stamp}`;
+  }
+}
+
+export interface TreeState {
+  head: string;
+  /** HEAD와 변경 파일 내용의 지문. 같은 내용이면 스테이징 여부와 관계없이 같다. */
+  fingerprint: string;
+  entries: StatusEntry[];
+  /** HEAD와 다른 경로별 내용 버전 */
+  versions: Map<string, string>;
+}
+
+/** 작업 트리의 현재 변경. 화면 갱신용 조회가 사용자의 git 명령과 index.lock을 다투지 않게 한다. */
+export async function treeState(root: string): Promise<TreeState> {
+  const env = { GIT_OPTIONAL_LOCKS: '0' };
+  const [head, entries, raw] = await Promise.all([
+    headHash(root),
+    status(root, env),
+    gitOk(root, ['diff', '--raw', '-z', '--no-renames', '--no-abbrev', '--no-ext-diff', 'HEAD'], env),
+  ]);
+  const modes = new Map<string, string>();
+  const parts = raw.split('\0');
+  for (let i = 0; i + 1 < parts.length; i += 2) modes.set(parts[i + 1], parts[i].split(' ')[1]);
+  for (const e of entries) if (e.x === '?') modes.set(e.path, '100644');
+
+  const versions = new Map<string, string>();
+  const h = crypto.createHash('sha1').update(head);
+  for (const p of [...modes.keys()].sort()) {
+    const v = `${modes.get(p)}:${await contentHash(root, p)}`;
+    versions.set(p, v);
+    h.update(JSON.stringify([p, v]));
+  }
+  // 되돌리거나 Commit한 파일의 캐시는 남기지 않는다.
+  const live = new Set([...versions.keys()].map((p) => path.join(root, p)));
+  for (const abs of hashCache.keys()) if (abs.startsWith(path.join(root, path.sep)) && !live.has(abs)) hashCache.delete(abs);
+  return { head, fingerprint: h.digest('hex'), entries, versions };
+}
+
+/** 작업 트리 상태 지문. 검증·승인·검토가 지금 내용에 대한 것인지 판단하는 데 쓴다. */
+export async function treeFingerprint(root: string): Promise<string> {
+  return (await treeState(root)).fingerprint;
 }
 
 export async function isClean(root: string): Promise<boolean> {

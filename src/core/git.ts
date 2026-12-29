@@ -44,8 +44,8 @@ export interface StatusEntry {
   origPath?: string;
 }
 
-export async function status(cwd: string): Promise<StatusEntry[]> {
-  const out = await gitOk(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+export async function status(cwd: string, env?: NodeJS.ProcessEnv): Promise<StatusEntry[]> {
+  const out = await gitOk(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], env);
   const parts = out.split('\0');
   const entries: StatusEntry[] = [];
   for (let i = 0; i < parts.length; i++) {

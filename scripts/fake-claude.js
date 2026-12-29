@@ -2,6 +2,8 @@
 // stream-json 형식으로 init → 도구 사용 → 결과를 내보내고, 테스트 저장소의 CT 정답 파일을 쓴다.
 // FAKE_CLAUDE_DELAY_MS: 결과까지 기다리는 시간, FAKE_CLAUDE_TICK_MS: 기다리는 동안 출력 간격 (0이면 출력 없음)
 // FAKE_CLAUDE_SLOW_IF / FAKE_CLAUDE_SLOW_MS: 프롬프트에 이 글자가 있으면 이 시간만큼 기다린다
+// FAKE_CLAUDE_ECHO: 최종 응답에 받은 요청의 첫 줄을 넣는다 (요청과 응답의 짝 확인용)
+// 프롬프트의 "fake-append <경로> <내용>" 줄: 그 파일 끝에 내용을 덧붙인다 (추가 작업이 누적되는지 확인용)
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -58,6 +60,12 @@ process.stdin.on('end', async () => {
     if (/실패|sub\(/.test(prompt)) ct001();
     if (prompt.includes('docs/README.md')) denials.push({ tool_name: 'Write', tool_input: { file_path: 'docs/README.md', content: '## math' } });
   }
+  for (const [, rel, text] of prompt.matchAll(/^fake-append (\S+) (.+)$/gm)) {
+    files[rel] = `${files[rel] ?? (fs.existsSync(rel) ? fs.readFileSync(rel, 'utf8') : '')}${text}\n`;
+  }
+  // FAKE_CLAUDE_HOLD_FILE: 이 파일이 있는 동안 끝내지 않는다 (PC 속도와 관계없이 실행 중 화면을 확인하기 위해).
+  const hold = process.env.FAKE_CLAUDE_HOLD_FILE;
+  while (hold && fs.existsSync(hold)) await new Promise((r) => setTimeout(r, 50));
   const t0 = Date.now();
   let n = 0;
   while (Date.now() - t0 < delay) {
@@ -70,5 +78,6 @@ process.stdin.on('end', async () => {
     fs.writeFileSync(rel, text, 'utf8');
   }
   out({ type: 'assistant', message: { content: [{ type: 'text', text: '완료했어요 (fake).' }] } });
-  out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', num_turns: 1, total_cost_usd: 0, permission_denials: denials });
+  const answer = !process.env.FAKE_CLAUDE_ECHO ? 'ok' : revise ? `처리: ${prompt.split('\n')[1]}` : '최초 작업을 마쳤어요.';
+  out({ type: 'result', subtype: 'success', is_error: false, result: answer, num_turns: 1, total_cost_usd: 0, permission_denials: denials });
 });

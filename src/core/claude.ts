@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import type { Denial, PathCategory, RunEvent, RunOutcome } from '../shared/types.js';
+import { logFooter, logHeader, type RunLogInfo } from './conversation.js';
 import { normalizePath } from './guard.js';
 import { personalClaudeExe } from './personal.js';
 
@@ -92,10 +93,12 @@ export interface ClaudeRunOptions {
   model?: string;
   timeoutMs: number;
   logFile: string;
+  /** 작업 대화 복원용으로 로그에 함께 남길 정보 */
+  logInfo: RunLogInfo;
   classify: (relPath: string) => PathCategory;
 }
 
-export function buildClaudeArgs(o: Omit<ClaudeRunOptions, 'exe' | 'cwd' | 'prompt' | 'timeoutMs' | 'logFile' | 'classify'>): string[] {
+export function buildClaudeArgs(o: Omit<ClaudeRunOptions, 'exe' | 'cwd' | 'prompt' | 'timeoutMs' | 'logFile' | 'logInfo' | 'classify'>): string[] {
   const args = [
     '-p',
     '--restricted',
@@ -134,6 +137,8 @@ export class ClaudeRun extends EventEmitter {
   private result?: { subtype: string; isError: boolean; text?: string; numTurns?: number; costUsd?: number; denials: unknown[] };
   private timer?: NodeJS.Timeout;
   private log?: fs.WriteStream;
+  /** 로그가 파일에 모두 쓰이면 끝난다. */
+  logClosed: Promise<void> = Promise.resolve();
 
   constructor(private readonly o: ClaudeRunOptions) {
     super();
@@ -160,9 +165,11 @@ export class ClaudeRun extends EventEmitter {
 
   start() {
     fs.mkdirSync(path.dirname(this.o.logFile), { recursive: true });
+    // 시작하자마자 작업 대화에 보이도록 머리글은 동기로 먼저 쓴다.
+    fs.appendFileSync(this.o.logFile, logHeader(this.o.sessionId, this.o.resume, this.o.logInfo), 'utf8');
     this.log = fs.createWriteStream(this.o.logFile, { flags: 'a' });
+    this.logClosed = new Promise((resolve) => this.log!.once('close', () => resolve()));
     const args = buildClaudeArgs(this.o);
-    this.log.write(`# ${new Date().toISOString()} ${this.o.resume ? 'resume' : 'start'} ${this.o.sessionId}\n`);
 
     this.emitEvent({ type: 'started', sessionId: this.o.sessionId, resume: this.o.resume, prompt: this.o.prompt });
     try {
@@ -189,7 +196,7 @@ export class ClaudeRun extends EventEmitter {
     this.child.stderr?.setEncoding('utf8');
     this.child.stderr?.on('data', (d: string) => {
       this.stderrTail = (this.stderrTail + d).slice(-4000);
-      this.log?.write(`[stderr] ${d}`);
+      this.log?.write(`[stderr] ${d.endsWith('\n') ? d : `${d}\n`}`);
     });
     // stdout이 끝까지 읽힌 뒤 close가 오므로 result 이벤트를 놓치지 않는다.
     this.child.on('close', (code) => this.finish(code));
@@ -297,7 +304,7 @@ export class ClaudeRun extends EventEmitter {
       else message = `Claude가 결과 없이 종료됐어요 (종료 코드 ${code}). ${this.stderrTail.trim().split('\n').slice(-3).join(' ')}`.trim();
     }
 
-    this.log?.end(`# done ${outcome} code=${code}\n`);
+    this.log?.end(logFooter(outcome, code, message));
     this.emitEvent({
       type: 'done',
       outcome,

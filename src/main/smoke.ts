@@ -116,7 +116,7 @@ export async function runSmoke(win: BrowserWindow, service: WorkflowService) {
     await waitFor('수정 요청 완료', `${reviewReady} && ${q('denials')} && ${q('verify')}?.textContent.includes('통과')`);
     await shot('revised-with-denial');
     const logText = await js<string>(`${q('log')}.textContent`);
-    record('같은 세션 수정 요청 + 재검증 통과', logText.includes('같은 세션으로 수정 요청'));
+    record('같은 세션 수정 요청 + 재검증 통과', logText.includes('같은 세션으로 추가 작업'));
 
     // 범위 밖 경로 허용 버튼
     await click('allow-docs/README.md');

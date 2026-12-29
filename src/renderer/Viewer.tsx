@@ -56,19 +56,45 @@ export function Viewer({ kind, root, wp, ct }: { kind: ViewerKind; root: string;
     setActivities(r.data?.activities ?? []);
   }, []);
 
+  // Diff 창으로 돌아오면 변경 목록만 다시 읽고, 본창의 저장소나 브랜치·HEAD가 달라졌을 때만 전체 상태를 읽는다.
+  const loadSeq = useRef(0);
+  const loadChanges = useCallback(async (onFocus = false) => {
+    const seq = ++loadSeq.current;
+    const r = await window.wf.changes(wp, ct);
+    if (seq !== loadSeq.current) return;
+    const s = snapRef.current;
+    // 전체 상태를 읽으면 이 조회가 다시 불리므로, 오류가 계속될 때 반복하지 않게 포커스 복귀 때만 확인한다.
+    if (onFocus && (!s || !r.ok || r.data.root !== s.root || r.data.branch !== s.branch || r.data.head !== s.head)) refresh();
+    if (!r.ok) return setError(r.error);
+    if (s && r.data.root !== s.root) return;
+    setError(null);
+    setChanges(r.data);
+    setLoadedAt(Date.now());
+    setFileSel((f) => (r.data.files.find((x) => x.path === f) ?? r.data.files.find((x) => f && x.origPath === f) ?? r.data.files[0])?.path ?? null);
+  }, [wp, ct, refresh]);
+  const snapRef = useRef(snap);
+  snapRef.current = snap;
+  const diffReady = useRef(false);
+
   useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onFocus = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => (diffReady.current ? loadChanges(true) : refresh()), 250);
+    };
     refresh();
     const offAct = window.wf.onActivity(setActivities);
     const offRun = window.wf.onRunEvent((m) => m.event.type === 'done' && refresh());
     const offVer = window.wf.onVerifyEvent((m) => m.event.type === 'done' && refresh());
-    window.addEventListener('focus', refresh);
+    window.addEventListener('focus', onFocus);
     return () => {
+      clearTimeout(timer);
       offAct();
       offRun();
       offVer();
-      window.removeEventListener('focus', refresh);
+      window.removeEventListener('focus', onFocus);
     };
-  }, [refresh]);
+  }, [refresh, loadChanges]);
 
   // 작업이 시작·끝날 때만 상태를 다시 읽는다 (출력마다 Git을 부르지 않게).
   const actKey = activities.map((a) => a.id).join(',');
@@ -96,22 +122,13 @@ export function Viewer({ kind, root, wp, ct }: { kind: ViewerKind; root: string;
   }, [snap, sameRepo, pkg, task, wp, ct]);
 
   useEffect(() => {
-    if (kind !== 'diff' || diffBlock) {
+    diffReady.current = kind === 'diff' && !diffBlock;
+    if (diffReady.current) loadChanges();
+    else {
+      loadSeq.current++;
       setChanges(null);
-      return;
     }
-    let alive = true;
-    window.wf.changes(wp, ct).then((r) => {
-      if (!alive) return;
-      if (!r.ok) return setError(r.error);
-      setChanges(r.data);
-      setLoadedAt(Date.now());
-      setFileSel((f) => (f && r.data.files.some((x) => x.path === f) ? f : r.data.files[0]?.path ?? null));
-    });
-    return () => {
-      alive = false;
-    };
-  }, [kind, diffBlock, snap, wp, ct]);
+  }, [kind, diffBlock, snap, loadChanges]);
 
   useEffect(() => {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight });

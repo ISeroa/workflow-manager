@@ -9,7 +9,7 @@ export type ThemeChoice = 'system' | 'light' | 'dark';
 export const FONT_LIMITS = { ui: { min: 12, max: 22, def: 14 }, code: { min: 11, max: 22, def: 13 } } as const;
 
 /** 상세 화면에서 접을 수 있는 영역 */
-export type SectionId = 'def' | 'log' | 'diff' | 'verify';
+export type SectionId = 'def' | 'chat' | 'log' | 'diff' | 'verify';
 
 /** 저장소별 화면 펼침 상태 */
 export interface ViewState {
@@ -183,6 +183,9 @@ export interface CheckResult {
 
 /** 검증 대상: CT id 또는 Work Package 통합 검증 */
 export const PACKAGE_SCOPE = 'PR';
+
+/** 검토한 내용과 Commit하려는 내용이 다를 때의 오류 문구 */
+export const REVIEW_CHANGED = '검토 이후 변경사항이 추가되었습니다. 최신 변경사항을 확인한 후 다시 Commit해 주세요.';
 
 /** Claude 미로그인으로 실행을 막을 때의 오류 문구 시작. 화면은 이 문구로 환경 점검을 연다. */
 export const CLAUDE_LOGIN_REQUIRED = 'Claude에 로그인되어 있지 않아 실행하지 않았어요.';
@@ -456,9 +459,21 @@ export interface ChangedFile {
   extraAllowed: boolean;
   binary: boolean;
   diff: string;
+  /** 내용 버전. 같은 경로라도 내용이 바뀌면 달라진다. */
+  version: string;
 }
 
 export interface ChangesView {
+  root: string;
+  branch: string;
+  head: string;
+  /** 커밋하지 않은 변경이 있는지 (Snapshot.clean과 같은 기준) */
+  dirty: boolean;
+  /**
+   * 이 목록이 나타내는 작업 트리 내용의 지문. 확인 체크와 Commit 요청을 이 내용에 묶는다.
+   * 읽는 동안 파일이 계속 바뀌어 확정하지 못했으면 빈 문자열 (Commit할 수 없음).
+   */
+  fingerprint: string;
   files: ChangedFile[];
   blockers: string[];
   needsOutOfScopeApproval: boolean;
@@ -471,6 +486,8 @@ export interface ChangesView {
 }
 
 export interface CommitRequest {
+  /** 마지막으로 검토한 ChangesView.fingerprint. 지금 내용과 다르면 Commit하지 않는다. */
+  reviewed: string;
   subject: string;
   approveOutOfScope: boolean;
   /** 보호 경로 변경을 사람이 직접 했다고 확인 */
@@ -485,6 +502,43 @@ export interface ReviseRequest {
   attachFailureLog: boolean;
   /** 이번 CT에 추가로 허용할 범위 밖 경로 */
   allowPaths: string[];
+}
+
+/** 사용자가 추가 작업으로 보낸 내용 (앱이 만든 전체 프롬프트가 아님) */
+export interface RunRequest {
+  text: string;
+  /** 실패 로그를 첨부한 검증 이름 */
+  attachedCheck?: string;
+  allowPaths: string[];
+}
+
+/** 작업 대화의 실행 한 번: 요청과 Claude의 결과 */
+export interface ConversationTurn {
+  id: string;
+  /** start: 최초 실행, followup: 같은 세션의 추가 작업 */
+  kind: 'start' | 'followup';
+  startedAt: string;
+  endedAt?: string;
+  /** 추가 작업 요청. 요청을 기록하지 않던 이전 버전의 실행이면 없다. */
+  request?: RunRequest;
+  running?: boolean;
+  /** 끝난 기록이 없으면 비어 있다 (앱이 도중에 종료됨 등). */
+  outcome?: RunOutcome;
+  /** Claude의 최종 응답 */
+  response?: string;
+  /** 최종 응답이 아니라 끝나기 전에 받은 마지막 응답 */
+  partial?: boolean;
+  /** 실패·중단 이유 */
+  message?: string;
+  numTurns?: number;
+  costUsd?: number;
+}
+
+export interface ConversationSession {
+  sessionId: string;
+  /** current: 이어서 작업할 수 있는 세션, archived: 새 세션 재실행·Rebase 등으로 보관됨, closed: Commit 등으로 끝난 세션 */
+  status: 'current' | 'archived' | 'closed';
+  turns: ConversationTurn[];
 }
 
 export interface PrView {
@@ -593,6 +647,8 @@ export interface WfApi {
   onActivity(cb: (list: Activity[]) => void): () => void;
   /** 이번 앱 실행에서 메인 프로세스가 받아 둔 CT 실행 로그 (별도 창·새로고침 복원용) */
   runLog(wp: string, ct: string): Promise<IpcResult<RunEventMessage[]>>;
+  /** CT의 작업 대화 (세션별, 시간순). 세션 로그 파일에서 복원하므로 앱을 다시 켜도 남는다. */
+  conversation(wp: string, ct: string): Promise<IpcResult<ConversationSession[]>>;
   /** 읽기 전용 별도 창 열기 (본창에서만) */
   openViewer(kind: ViewerKind, wp: string, ct: string): Promise<IpcResult<null>>;
   /** 테마·글자 설정이 바뀌면 모든 창에 알린다 */

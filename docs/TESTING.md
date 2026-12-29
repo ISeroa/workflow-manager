@@ -19,6 +19,7 @@
 | PR 제목 | `e2e:prtitle` | `smoke:prtitle` |
 | Editor Guide | `e2e:guide` | `smoke:guide` |
 | Claude 인증 실패·새 세션 재실행 | `e2e:retry` |  |
+| 추가 작업·작업 대화·외부 변경 동기화·Commit 지문 | `e2e:followup` | `smoke:followup` |
 | 설정 저장·복원 |  | `smoke:settings` |
 | 배지·Viewer·브랜치 변경 |  | `smoke:view` |
 | 복구 안내 |  | `smoke:recovery` |

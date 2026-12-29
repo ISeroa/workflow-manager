@@ -98,6 +98,7 @@ async function main() {
       maxTurns: 1,
       timeoutMs: 30_000,
       logFile: path.join(tmp, 'fake-run.ndjson'),
+      logInfo: { repo: 'test' },
       classify: () => 'allowed',
     });
     run.on('event', (e: RunEvent) => {
@@ -128,6 +129,7 @@ async function main() {
       maxTurns: 1,
       timeoutMs: 10_000,
       logFile: path.join(tmp, 'run.ndjson'),
+      logInfo: { repo: 'test' },
       classify: () => 'allowed',
     });
     run.on('event', (e: RunEvent) => {

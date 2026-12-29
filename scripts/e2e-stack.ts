@@ -399,7 +399,7 @@ async function lostCases() {
     await expectError('[Update from Parent] 해당 CT 실행 차단', () => s.svc.start(WP, 'CT-001'), LOST);
     await expectError('[Update from Parent] 후속 CT 실행 차단', () => s.svc.start(WP, 'CT-002'), /앞선 작업 CT-001가 확인 필요/);
     await expectError('[Update from Parent] 후속 CT 수정 요청 차단', () => s.svc.revise(WP, 'CT-002', { text: 'x', attachFailureLog: false, allowPaths: [] }), /앞선 작업 CT-001가 확인 필요/);
-    await expectError('[Update from Parent] 해당 CT Commit 차단', () => s.svc.commit(WP, 'CT-001', { subject: '', approveOutOfScope: false, approveProtected: false, ackBinary: false, manualChecked: [] }), LOST);
+    await expectError('[Update from Parent] 해당 CT Commit 차단', () => s.svc.commit(WP, 'CT-001', { reviewed: '', subject: '', approveOutOfScope: false, approveProtected: false, ackBinary: false, manualChecked: [] }), LOST);
     const svcB = new WorkflowService(new LocalStore(s.store));
     await svcB.openRepo(s.repo);
     check('[Update from Parent] 앱 재시작 후에도 확인 필요 유지', (await stateOf(svcB)).startsWith('CT-001:unverified'));

@@ -10,6 +10,7 @@ import {
   type ChangedFile,
   type ChangesView,
   type CheckResult,
+  type ConversationSession,
   type DoctorCheck,
   type FixAction,
   type FixResult,
@@ -36,6 +37,7 @@ import {
   type WfApi,
 } from '../shared/types';
 import { checkPrTitle } from '../shared/prtitle';
+import { Composer, Conversation } from './Conversation';
 
 declare global {
   interface Window {
@@ -104,6 +106,16 @@ const CHECK_LABEL: Record<CheckResult['outcome'], string> = {
   error: '실행 오류',
 };
 const LIVE_CHARS = 6000;
+/** 창 포커스가 연달아 바뀌어도 변경 목록은 한 번만 다시 읽는다. */
+const FOCUS_SYNC_MS = 250;
+
+/** CT별로 작성 중인 입력. subject가 없으면 기본 제목을 쓴다. */
+type Draft = { text?: string; attach?: boolean; subject?: string };
+/** Commit 전 확인 체크. 확인할 때의 작업 트리 내용(fp)이 지금과 같을 때만 유효하다. */
+type Approval = { fp: string; oos: boolean; prot: boolean; binary: boolean; manual: string[] };
+const NO_APPROVAL: Approval = { fp: '', oos: false, prot: false, binary: false, manual: [] };
+/** 마지막으로 본 뒤 더 바뀐 파일 */
+type Marks = { files: Record<string, 'new' | 'changed'>; removed: number };
 
 const key = (wp: string, scope: string) => `${wp}/${scope}`;
 
@@ -379,7 +391,14 @@ export function App() {
   const [logs, setLogs] = useState<Record<string, RunEvent[]>>({});
   const [live, setLive] = useState<Record<string, Live>>({});
   const [manual, setManual] = useState<Record<string, string[]>>({});
-  const [changes, setChanges] = useState<ChangesView | null>(null);
+  // 아래 값들은 저장소·CT별(viewKey)로 두어 다른 CT의 내용이 섞이지 않게 한다.
+  const [changesState, setChangesState] = useState<{ key: string; view: ChangesView; at: number } | null>(null);
+  const [changesLoading, setChangesLoading] = useState(false);
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+  const [approvals, setApprovals] = useState<Record<string, Approval>>({});
+  const [marks, setMarks] = useState<Record<string, Marks>>({});
+  const [chat, setChat] = useState<{ key: string; sessions: ConversationSession[] } | null>(null);
+  const [chatTick, setChatTick] = useState(0);
   const [pr, setPr] = useState<PrView | null>(null);
   const [prTitle, setPrTitle] = useState('');
   const [prBody, setPrBody] = useState('');
@@ -389,12 +408,7 @@ export function App() {
   const [prUrl, setPrUrl] = useState<string | null>(null);
   const [fileSel, setFileSel] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [reviseText, setReviseText] = useState('');
-  const [attachLog, setAttachLog] = useState(false);
-  const [subject, setSubject] = useState('');
-  const [approveOos, setApproveOos] = useState(false);
-  const [approveProt, setApproveProt] = useState(false);
-  const [ackBinary, setAckBinary] = useState(false);
+
   const [lastCommit, setLastCommit] = useState<{ ct: string; hash: string } | null>(null);
   const [doctor, setDoctor] = useState<DoctorCheck[] | null>(null);
   const [doctorOpen, setDoctorOpen] = useState(false);
@@ -569,6 +583,21 @@ export function App() {
       window.wf.onRunEvent((msg) => {
         const k = key(msg.wp, msg.ct);
         setLogs((prev) => ({ ...prev, [k]: [...(prev[k] ?? []), msg.event] }));
+        if (msg.event.type === 'started') {
+          // 실행 전 목록은 더 이상 맞지 않는다. 새 세션이면 이전 세션에서 한 확인과 비교 기준도 버린다.
+          const vk = `${snapRef.current?.root}|${k}`;
+          const drop = <T,>(prev: Record<string, T>) => {
+            const { [vk]: _, ...rest } = prev;
+            return rest;
+          };
+          setChangesState((c) => (c?.key === vk ? null : c));
+          setMarks(drop);
+          if (!msg.event.resume) {
+            setApprovals(drop);
+            delete seen.current[vk];
+          }
+        }
+        if (msg.event.type === 'started' || msg.event.type === 'done') setChatTick((n) => n + 1);
         if (msg.event.type === 'done') refresh();
       }),
     [refresh],
@@ -628,15 +657,106 @@ export function App() {
   const isPrSel = sel?.ct === PACKAGE_SCOPE;
   const task: TaskView | undefined = useMemo(() => (isPrSel ? undefined : pkg?.tasks.find((t) => t.id === sel?.ct)), [pkg, sel, isPrSel]);
   const selKey = sel ? key(sel.wp, sel.ct) : '';
+  const viewKey = snap && sel ? `${snap.root}|${selKey}` : '';
+  const changes = task?.state === 'review' && changesState?.key === viewKey ? changesState.view : null;
+  const draft: Draft = drafts[viewKey] ?? {};
+  const editDraft = (patch: Draft) => setDrafts((prev) => ({ ...prev, [viewKey]: { ...prev[viewKey], ...patch } }));
+  const subject = draft.subject ?? changes?.commitSubject ?? '';
+  // 내용이 실제로 바뀌면 이전 확인은 저절로 무효가 되고, 포커스 복귀나 새로고침만으로는 풀리지 않는다.
+  const savedApproval = approvals[viewKey];
+  const approval = changes?.fingerprint && savedApproval?.fp === changes.fingerprint ? savedApproval : NO_APPROVAL;
+  const approvalReset = !!changes && !!savedApproval && approval === NO_APPROVAL && (savedApproval.oos || savedApproval.prot || savedApproval.binary || savedApproval.manual.length > 0);
+  const approve = (patch: Partial<Approval>) => changes && setApprovals((prev) => ({ ...prev, [viewKey]: { ...approval, ...patch, fp: changes.fingerprint } }));
+  const mark = marks[viewKey];
+  const markCount = mark ? Object.keys(mark.files).length : 0;
   const taskLog = sel ? logs[selKey] ?? [] : [];
   const lastDone = [...taskLog].reverse().find((e): e is DoneEvent => e.type === 'done');
   const verifyingHere = !!snap?.verifying && !!sel && snap.verifying.wp === sel.wp && snap.verifying.scope === sel.ct;
-  const manualChecked = manual[selKey] ?? [];
+  const manualChecked = isPrSel ? (manual[viewKey] ?? []) : approval.manual;
+
+  // 비동기 작업이 끝났을 때의 최신 화면 상태를 보기 위한 참조
+  const snapRef = useRef(snap);
+  snapRef.current = snap;
+  const reviewSel = useRef<Sel | null>(null);
+  reviewSel.current = task?.state === 'review' ? sel : null;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+
+  /** 마지막으로 화면에 보여 준 변경 (추가로 바뀐 파일을 표시할 때의 비교 기준) */
+  const seen = useRef<Record<string, { fingerprint: string; versions: Record<string, string> }>>({});
+  const loadSeq = useRef(0);
+
+  /**
+   * 변경 목록만 다시 읽는다. 읽는 동안 이전 내용을 그대로 보여 주고, 늦게 온 이전 요청의 결과는 버린다.
+   * 전체 상태(snapshot)는 브랜치·HEAD·미커밋 여부가 달라졌을 때만 다시 읽는다.
+   */
+  const loadChanges = useCallback(
+    async (t: Sel, root: string): Promise<ChangesView | undefined> => {
+      const seq = ++loadSeq.current;
+      setChangesLoading(true);
+      const c = await call(window.wf.changes(t.wp, t.ct), setError);
+      if (seq !== loadSeq.current) return c;
+      setChangesLoading(false);
+      if (!c || c.root !== root) return c;
+      const vk = `${root}|${key(t.wp, t.ct)}`;
+      const versions = Object.fromEntries(c.files.map((f) => [f.path, f.version]));
+      const prev = seen.current[vk];
+      if (prev && c.fingerprint && prev.fingerprint !== c.fingerprint) {
+        const removed = Object.keys(prev.versions).filter((p) => !(p in versions)).length;
+        setMarks((all) => {
+          const files: Marks['files'] = {};
+          for (const p of Object.keys(versions)) {
+            const now = !(p in prev.versions) ? 'new' : prev.versions[p] !== versions[p] ? 'changed' : undefined;
+            const m = all[vk]?.files[p] ?? now;
+            if (m) files[p] = m;
+          }
+          return { ...all, [vk]: { files, removed: (all[vk]?.removed ?? 0) + removed } };
+        });
+      }
+      if (c.fingerprint) seen.current[vk] = { fingerprint: c.fingerprint, versions };
+      setChangesState({ key: vk, view: c, at: Date.now() });
+      setFileSel((f) => (c.files.find((x) => x.path === f) ?? c.files.find((x) => f && x.origPath === f) ?? c.files[0])?.path ?? null);
+      const s = snapRef.current;
+      if (s && s.root === root && (s.branch !== c.branch || s.head !== c.head || s.clean === c.dirty)) refresh();
+      return c;
+    },
+    [refresh],
+  );
+
+  // 다른 프로그램에서 작업하고 돌아오면 검토 중인 CT의 변경 목록을 다시 읽는다 (Claude·GitHub는 부르지 않는다).
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onFocus = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const s = snapRef.current;
+        if (s && reviewSel.current && !busyRef.current) loadChanges(reviewSel.current, s.root);
+      }, FOCUS_SYNC_MS);
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [loadChanges]);
+
+  // 작업 대화는 세션 로그에서 읽는다. 실행이 시작·끝날 때와 CT를 바꿀 때만 다시 읽는다.
+  const chatSeq = useRef(0);
+  useEffect(() => {
+    const seq = ++chatSeq.current;
+    if (!sel || !task) return;
+    call(window.wf.conversation(sel.wp, sel.ct), setError).then((sessions) => {
+      if (sessions && seq === chatSeq.current) setChat({ key: viewKey, sessions });
+    });
+  }, [viewKey, task?.state, task?.session?.sessionId, chatTick]);
+  const chatSessions = chat?.key === viewKey ? chat.sessions : undefined;
 
   // 검토 상태면 변경 목록을, PR 화면이면 PR 상태를 불러온다.
   useEffect(() => {
-    setChanges(null);
     setPr(null);
+    // 다른 대상으로 바뀌었으면 진행 중이던 변경 조회 결과는 쓰지 않는다.
+    loadSeq.current++;
+    setChangesLoading(false);
     if (!sel || !snap) return;
     let alive = true;
     // 계획이 없는 완료 WP(요약만 있음)는 PR 화면을 불러오지 않는다.
@@ -650,12 +770,7 @@ export function App() {
         if (!prEdited.body) setPrBody(v.body);
       });
     } else if (task?.state === 'review') {
-      call(window.wf.changes(sel.wp, sel.ct), setError).then((c) => {
-        if (!alive || !c) return;
-        setChanges(c);
-        setFileSel((f) => (f && c.files.some((x) => x.path === f) ? f : c.files[0]?.path ?? null));
-        setSubject((s) => s || c.commitSubject);
-      });
+      loadChanges(sel, snap.root);
     }
     return () => {
       alive = false;
@@ -663,11 +778,6 @@ export function App() {
   }, [sel, task?.state, snap]);
 
   useEffect(() => {
-    setSubject('');
-    setApproveOos(false);
-    setApproveProt(false);
-    setAckBinary(false);
-    setAttachLog(false);
     setPrTitle('');
     setPrBody('');
     setPrEdited({ title: false, body: false });
@@ -682,12 +792,12 @@ export function App() {
   useEffect(() => {
     const d = document.body.dataset;
     d.phase = isPrSel ? 'pr' : task ? task.state : 'none';
-    d.changes = changes ? String(changes.files.length) : '';
+    d.changes = changes && !changesLoading ? String(changes.files.length) : '';
     d.busy = busy ? '1' : '';
     d.verifying = snap?.verifying ? '1' : '';
     d.ahead = String(snap?.remote?.ahead ?? '');
     d.branch = snap?.branch ?? '';
-  }, [task, changes, busy, snap, isPrSel]);
+  }, [task, changes, changesLoading, busy, snap, isPrSel]);
 
   const act = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -1085,16 +1195,27 @@ export function App() {
       await refresh();
     });
 
-  const revise = (allowPaths: string[] = []) =>
-    sel &&
-    act(async () => {
-      const r = await call(window.wf.revise(sel.wp, sel.ct, { text: allowPaths.length ? '' : reviseText, attachFailureLog: !allowPaths.length && attachLog, allowPaths }), runError);
-      if (r !== undefined && !allowPaths.length) {
-        setReviseText('');
-        setAttachLog(false);
-      }
-      await refresh();
-    });
+  // 화면이 다시 그려지기 전에 두 번 눌러도 한 번만 보낸다 (서비스도 동시 실행을 막는다).
+  const sending = useRef(false);
+  const revise = async (allowPaths: string[] = []) => {
+    if (!sel || sending.current) return;
+    sending.current = true;
+    const vk = viewKey;
+    const text = allowPaths.length ? '' : (draft.text ?? '');
+    const attachFailureLog = !allowPaths.length && !!draft.attach && !!failedResult;
+    try {
+      await act(async () => {
+        const r = await call(window.wf.revise(sel.wp, sel.ct, { text, attachFailureLog, allowPaths }), runError);
+        // 접수됐을 때만 비운다. 접수를 기다리는 동안 고쳐 쓴 내용은 남긴다.
+        if (r !== undefined && !allowPaths.length) {
+          setDrafts((prev) => ({ ...prev, [vk]: { ...prev[vk], attach: false, text: (prev[vk]?.text ?? '') === text ? '' : prev[vk]?.text } }));
+        }
+        await refresh();
+      });
+    } finally {
+      sending.current = false;
+    }
+  };
 
   const cancel = () => act(async () => void (await call(window.wf.cancel(), setError)));
   const verify = () =>
@@ -1108,9 +1229,26 @@ export function App() {
 
   const commit = () =>
     sel &&
+    snap &&
+    changes &&
     act(async () => {
-      const r = await call(window.wf.commit(sel.wp, sel.ct, { subject, approveOutOfScope: approveOos, approveProtected: approveProt, ackBinary, manualChecked }), setError);
+      const r = await call(
+        window.wf.commit(sel.wp, sel.ct, {
+          reviewed: changes.fingerprint,
+          subject,
+          approveOutOfScope: approval.oos,
+          approveProtected: approval.prot,
+          ackBinary: approval.binary,
+          manualChecked,
+        }),
+        setError,
+      );
+      // 검토 이후 바뀐 내용이 있어 거부됐을 수 있으므로 최신 변경을 다시 보여 준다.
+      if (!r) await loadChanges(sel, snap.root);
       if (r) {
+        setDrafts(({ [viewKey]: _, ...rest }) => rest);
+        setMarks(({ [viewKey]: _, ...rest }) => rest);
+        delete seen.current[viewKey];
         setLastCommit({ ct: sel.ct, hash: r.hash });
         const s = await call(window.wf.snapshot(), setError);
         if (s) {
@@ -1134,11 +1272,16 @@ export function App() {
       await refresh();
     });
 
-  const toggleManual = (name: string) =>
-    setManual((prev) => {
-      const cur = prev[selKey] ?? [];
-      return { ...prev, [selKey]: cur.includes(name) ? cur.filter((x) => x !== name) : [...cur, name] };
-    });
+  const toggleManual = (name: string) => {
+    const next = manualChecked.includes(name) ? manualChecked.filter((x) => x !== name) : [...manualChecked, name];
+    if (isPrSel) setManual((prev) => ({ ...prev, [viewKey]: next }));
+    else approve({ manual: next });
+  };
+
+  const dismissMarks = () => {
+    setMarks(({ [viewKey]: _, ...rest }) => rest);
+    if (approvalReset) setApprovals(({ [viewKey]: _, ...rest }) => rest);
+  };
 
   const toggle = (id: string) =>
     setExpanded((prev) => {
@@ -1175,6 +1318,9 @@ export function App() {
     );
   }
 
+  // 검토 중에는 자동으로 다시 읽은 변경 목록이 snapshot보다 최신이다.
+  const clean = changes ? !changes.dirty : snap.clean;
+  const dirtyFiles = changes ? changes.files.map((f) => f.path) : snap.dirtyFiles;
   const running = !!snap.running;
   const idle = !busy && !running && !snap.verifying && !snap.gitOp && activities.length === 0;
   const currentPkg = snap.packages.find((p) => p.isCurrentBranch);
@@ -1182,7 +1328,7 @@ export function App() {
   const manualItems = (isPrSel ? pr?.verify.items : task?.verify)?.filter((i) => i.kind === 'manual') ?? [];
   const manualOk = manualItems.every((i) => manualChecked.includes(i.name));
   const commitDisabled =
-    !idle || !changes || changes.blockers.length > 0 || (changes.needsOutOfScopeApproval && !approveOos) || (changes.protectedFiles.length > 0 && !approveProt) || (changes.needsBinaryAck && !ackBinary) || !manualOk;
+    !idle || !changes || changes.blockers.length > 0 || (changes.needsOutOfScopeApproval && !approval.oos) || (changes.protectedFiles.length > 0 && !approval.prot) || (changes.needsBinaryAck && !approval.binary) || !manualOk;
   const failedResult = changes?.verify.fresh ? changes.verify.results?.find((r) => r.outcome !== 'passed' && r.outcome !== 'skipped') : undefined;
 
   return (
@@ -1254,9 +1400,9 @@ export function App() {
           <span className={`dot ${!doctor ? 'warn' : doctor.some((c) => c.status === 'fail') ? 'bad' : doctor.some((c) => c.status === 'warn') ? 'warn' : ''}`} style={{ display: 'inline-block', marginRight: 6 }} />
           환경 점검
         </button>
-        <span className="chip" title={snap.dirtyFiles.join('\n')}>
-          <span className={`dot ${snap.clean ? '' : 'warn'}`} />
-          {snap.clean ? '작업 트리 깨끗' : `미커밋 변경 ${snap.dirtyFiles.length}`}
+        <span className="chip" title={dirtyFiles.join('\n')}>
+          <span className={`dot ${clean ? '' : 'warn'}`} />
+          {clean ? '작업 트리 깨끗' : `미커밋 변경 ${dirtyFiles.length}`}
         </span>
         <ThemeSwitch value={theme} onChange={chooseTheme} />
         <button onClick={() => setViewOpen((v) => !v)} aria-expanded={viewOpen} data-testid="view-toggle">글자 크기</button>
@@ -1552,6 +1698,44 @@ export function App() {
                 </div>
               </Section>
 
+              {(task.state === 'review' || task.state === 'running' || !!chatSessions?.length) && (
+                <Section
+                  id="chat"
+                  title="작업 대화"
+                  collapsed={collapsed}
+                  onToggle={toggleSection}
+                  testId="chat-section"
+                  summary={
+                    <>
+                      {task.state === 'running' && <span className="badge running">◐ 작업 중</span>}
+                      {task.session && <span className="mono faint">세션 {task.session.sessionId.slice(0, 8)}</span>}
+                      {!!task.session?.archived && <span className="faint">보관된 이전 세션 {task.session.archived}</span>}
+                    </>
+                  }
+                >
+                  <div className="body">
+                    <Conversation key={viewKey} sessions={chatSessions} />
+                    {(task.state === 'review' || task.state === 'running') && (
+                      <Composer
+                        text={draft.text ?? ''}
+                        onText={(text) => editDraft({ text })}
+                        canAttach={!!failedResult}
+                        attach={!!draft.attach}
+                        onAttach={(attach) => editDraft({ attach })}
+                        blocked={
+                          task.state === 'running'
+                            ? '실행이 끝나면 보낼 수 있어요. 다음 요청은 미리 써 둘 수 있어요.'
+                            : !idle
+                              ? '진행 중인 작업이 끝나면 보낼 수 있어요.'
+                              : undefined
+                        }
+                        onSend={() => revise()}
+                      />
+                    )}
+                  </div>
+                </Section>
+              )}
+
               {(taskLog.length > 0 || task.state === 'running') && (
                 <Section
                   id="log"
@@ -1636,22 +1820,43 @@ export function App() {
                     )
                   }
                   actions={
-                    <button className="small" onClick={() => window.wf.openViewer('diff', pkg.id, task.id)} data-testid="open-diff-window" title="Diff를 읽기 전용 별도 창으로 봐요">
-                      별도 창으로 보기
-                    </button>
+                    <>
+                      {changes && <span className="faint" data-testid="changes-at">{new Date(changesState!.at).toLocaleTimeString()} 갱신</span>}
+                      <button className="small" onClick={() => loadChanges(sel, snap.root)} disabled={busy} data-testid="changes-refresh" title="작업 트리의 변경을 다시 읽어요. 이 창으로 돌아올 때도 자동으로 읽어요.">
+                        새로고침
+                      </button>
+                      <button className="small" onClick={() => window.wf.openViewer('diff', pkg.id, task.id)} data-testid="open-diff-window" title="Diff를 읽기 전용 별도 창으로 봐요">
+                        별도 창으로 보기
+                      </button>
+                    </>
                   }
                 >
                   {!changes ? (
                     <div className="diff-empty">변경을 불러오는 중…</div>
                   ) : (
                     <>
+                      {(markCount > 0 || !!mark?.removed || approvalReset) && (
+                        <div className="changes-note" data-testid="changes-note">
+                          <span>
+                            {[
+                              markCount > 0 && `추가 변경사항 ${markCount}건이 반영되었습니다.`,
+                              !!mark?.removed && `변경이 없어진 파일 ${mark.removed}건은 목록에서 뺐어요.`,
+                              approvalReset && '내용이 바뀌어 이전 확인 체크를 해제했어요. 다시 확인하세요.',
+                            ]
+                              .filter(Boolean)
+                              .join(' ')}
+                          </span>
+                          <button className="small" onClick={dismissMarks} data-testid="changes-note-close">표시 지우기</button>
+                        </div>
+                      )}
                       <div className="changes">
                         <div className="files">
                           {changes.files.length === 0 && <div className="faint" style={{ padding: 6 }}>변경 없음</div>}
                           {changes.files.map((f) => (
                             <div key={f.path} className={`file ${fileSel === f.path ? 'sel' : ''}`} onClick={() => setFileSel(f.path)}>
                               <span className="st">{FILE_STATUS[f.status]}</span>
-                              <span className="name" title={f.path}>{f.path}</span>
+                              <span className="name" title={f.origPath ? `${f.origPath} → ${f.path}` : f.path}>{f.path}</span>
+                              {mark?.files[f.path] && <span className="mark" data-testid={`mark-${f.path}`}>{mark.files[f.path] === 'new' ? '[신규]' : '[추가 변경]'}</span>}
                               <span className={`cat cat-${f.category}`}>
                                 {f.binary ? '바이너리 ' : ''}
                                 {f.extraAllowed ? '추가 허용' : CATEGORY_LABEL[f.category]}
@@ -1683,7 +1888,7 @@ export function App() {
               )}
 
               {task.state === 'review' && changes && (
-                <div className="section">
+                <div className="section" data-testid="commit-area">
                   {changes.blockers.length > 0 && (
                     <div className="blockers" data-testid="blockers">
                       Commit할 수 없어요
@@ -1691,43 +1896,26 @@ export function App() {
                     </div>
                   )}
                   <div className="commit-box">
-                    <div className="revise">
-                      <textarea
-                        placeholder="수정 요청 (같은 Claude 세션으로 이어서 실행해요)"
-                        value={reviseText}
-                        onChange={(e) => setReviseText(e.target.value)}
-                        data-testid="revise-text"
-                      />
-                      <div className="revise-actions">
-                        {failedResult && (
-                          <label className="check">
-                            <input type="checkbox" checked={attachLog} onChange={(e) => setAttachLog(e.target.checked)} data-testid="attach-log" />
-                            실패 로그 첨부
-                          </label>
-                        )}
-                        <button onClick={() => revise()} disabled={!idle || (!reviseText.trim() && !attachLog)} data-testid="revise">수정 요청</button>
-                      </div>
-                    </div>
                     <div className="commit-subject">
                       <span className="prefix">{task.id}:</span>
-                      <input type="text" value={subject} onChange={(e) => setSubject(e.target.value)} data-testid="subject" />
+                      <input type="text" value={subject} onChange={(e) => editDraft({ subject: e.target.value })} data-testid="subject" />
                     </div>
                     <div className="trailers">{changes.commitTrailers.join('  ·  ')}</div>
                     {changes.protectedFiles.length > 0 && (
                       <label className="check" style={{ color: 'var(--danger)' }}>
-                        <input type="checkbox" checked={approveProt} onChange={(e) => setApproveProt(e.target.checked)} data-testid="approve-protected" />
+                        <input type="checkbox" checked={approval.prot} onChange={(e) => approve({ prot: e.target.checked })} data-testid="approve-protected" />
                         보호 경로 변경({changes.protectedFiles.join(', ')})은 내가 직접 작업했고 이 Commit에 포함할게요
                       </label>
                     )}
                     {changes.needsOutOfScopeApproval && (
                       <label className="check" style={{ color: 'var(--warn)' }}>
-                        <input type="checkbox" checked={approveOos} onChange={(e) => setApproveOos(e.target.checked)} />
+                        <input type="checkbox" checked={approval.oos} onChange={(e) => approve({ oos: e.target.checked })} data-testid="approve-oos" />
                         범위 밖 변경을 확인했고 이 Commit에 포함할게요
                       </label>
                     )}
                     {changes.needsBinaryAck && (
                       <label className="check">
-                        <input type="checkbox" checked={ackBinary} onChange={(e) => setAckBinary(e.target.checked)} />
+                        <input type="checkbox" checked={approval.binary} onChange={(e) => approve({ binary: e.target.checked })} data-testid="ack-binary" />
                         바이너리 파일(에셋)은 에디터에서 직접 확인했어요
                       </label>
                     )}
@@ -2501,7 +2689,7 @@ function PrPanel(p: {
 export function LogLine({ e }: { e: RunEvent }) {
   switch (e.type) {
     case 'started':
-      return <div className="line faint">{e.resume ? '— 같은 세션으로 수정 요청 —' : `— 새 세션 ${e.sessionId.slice(0, 8)} —`}</div>;
+      return <div className="line faint">{e.resume ? '— 같은 세션으로 추가 작업 —' : `— 새 세션 ${e.sessionId.slice(0, 8)} —`}</div>;
     case 'init':
       return e.model ? <div className="line faint">모델 {e.model}</div> : null;
     case 'tool':
@@ -2643,10 +2831,10 @@ function NextBar(p: {
     const s = task.session;
     const retry = s?.retry;
     if (retry && !retry.blockers.length) {
-      // 실패한 기록만 남고 변경이 없는 경우(인증 실패 등): 수정 요청(resume)으로는 복구되지 않을 수 있어 새 세션 재실행을 안내한다.
+      // 실패한 기록만 남고 변경이 없는 경우(인증 실패 등): 추가 작업(resume)으로는 복구되지 않을 수 있어 새 세션 재실행을 안내한다.
       const how = s!.lastOutcome ? `${OUTCOME_LABEL[s!.lastOutcome]} 상태로 끝났어요` : '끝나지 못했어요';
       text = `Claude 실행이 ${how}. 로그인 문제였다면 환경 점검에서 로그인한 뒤 [새 세션으로 다시 실행]하세요. 이전 세션과 로그는 보관돼요.`;
-    } else if (p.lastDone && p.lastDone.outcome !== 'success') text = `Claude 실행이 ${OUTCOME_LABEL[p.lastDone.outcome]} 상태로 끝났어요. 변경을 검토하거나 수정 요청하세요.`;
+    } else if (p.lastDone && p.lastDone.outcome !== 'success') text = `Claude 실행이 ${OUTCOME_LABEL[p.lastDone.outcome]} 상태로 끝났어요. 변경을 검토하거나 추가 작업을 지시하세요.`;
     else if (c && c.blockers.length) text = c.blockers[0];
     else if (c && c.protectedFiles.length) text = '보호 경로 변경이 직접 작업한 것인지 확인하고 체크하세요.';
     else if (c && c.needsOutOfScopeApproval) text = '범위 밖 변경을 확인하고 승인하세요.';

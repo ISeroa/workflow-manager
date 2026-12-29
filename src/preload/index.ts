@@ -51,6 +51,7 @@ const api: WfApi = {
     ipcRenderer.on('wf:verify-event', h);
     return () => ipcRenderer.removeListener('wf:verify-event', h);
   },
+  conversation: (wp, ct) => ipcRenderer.invoke('wf:conversation', wp, ct),
   runLog: (wp, ct) => ipcRenderer.invoke('wf:runLog', wp, ct),
   openViewer: (kind, wp, ct) => ipcRenderer.invoke('wf:openViewer', kind, wp, ct),
   onSettings: (cb) => {

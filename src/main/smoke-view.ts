@@ -93,7 +93,7 @@ export async function runViewSmoke(win: BrowserWindow, service: WorkflowService)
         const s = await service.snapshot();
         return !s.running && !s.verifying && s.packages.find((p) => p.id === WP)!.tasks[0].state === 'review' && (await service.changes(WP, 'CT-001')).verify.passed;
       });
-      await service.commit(WP, 'CT-001', { subject: '', approveOutOfScope: false, approveProtected: false, ackBinary: false, manualChecked: ['함수 이름이 작업 정의와 같다'] });
+      await service.commit(WP, 'CT-001', { reviewed: (await service.changes(WP, 'CT-001')).fingerprint, subject: '', approveOutOfScope: false, approveProtected: false, ackBinary: false, manualChecked: ['함수 이름이 작업 정의와 같다'] });
       service.store.setSession(repo, 'WP-L0NG', 'CT-001', { sessionId: 'smoke-review', branch: 'feat/wp-l0ng', startHead: 'x', runs: 1, lastOutcome: 'success' });
       // team 모드는 Push 후에 다음 CT를 실행한다.
       await service.push(WP);
@@ -175,7 +175,7 @@ export async function runViewSmoke(win: BrowserWindow, service: WorkflowService)
       await js(`${qw('ct-CT-001')}.click()`);
       await sleep(4500);
       const t = await bar();
-      record(`${step} 다른 CT를 보는 동안에도 실행 대상 표시`, /Claude 수정 요청 실행 중/.test(t) && /WP-T3ST \/ CT-002/.test(t) && (await js<boolean>(`${qw('ct-CT-001')}.classList.contains('sel')`)), t);
+      record(`${step} 다른 CT를 보는 동안에도 실행 대상 표시`, /Claude 추가 작업 실행 중/.test(t) && /WP-T3ST \/ CT-002/.test(t) && (await js<boolean>(`${qw('ct-CT-001')}.classList.contains('sel')`)), t);
       const el = await text('activity-elapsed');
       record(`${step} 경과 시간 증가`, /경과 00:0[4-9]/.test(el), el);
       const outText = await text('activity-output');
@@ -306,7 +306,7 @@ export async function runViewSmoke(win: BrowserWindow, service: WorkflowService)
       const viewLines = await vjs<number>(lv, `document.querySelectorAll('[data-testid="viewer-log"] .line.txt').length`);
       record('6 별도 창 로그가 실시간으로 늘어남', n2 > n1, `${n1} → ${n2}`);
       record('6 본창과 별도 창 로그 일치 (같은 메인 상태 구독)', Math.abs(mainLines - viewLines) <= 1, `본창 ${mainLines} / 별도 창 ${viewLines}`);
-      record('6 별도 창에도 실행 상태 표시', /Claude 수정 요청 실행 중/.test(await vjs<string>(lv, `document.querySelector('[data-testid="activity"]').textContent`)));
+      record('6 별도 창에도 실행 상태 표시', /Claude 추가 작업 실행 중/.test(await vjs<string>(lv, `document.querySelector('[data-testid="activity"]').textContent`)));
       await js(`${q('open-log-window')}.click()`);
       await sleep(800);
       record('6 같은 대상은 창을 하나만 연다', viewerWins().length === 1);
@@ -343,7 +343,7 @@ export async function runViewSmoke(win: BrowserWindow, service: WorkflowService)
       const actNow = await vjs<string>(lv2, `document.querySelector('[data-testid="activity"]')?.textContent ?? ''`);
       record(
         '6 로그 창 다시 열기: 본창과 같은 로그·실행 상태, 실행은 하나',
-        lv2 !== lv && Math.abs(mainNow - viewNow) <= 1 && viewNow >= mainLines - 1 && /Claude 수정 요청 실행 중/.test(actNow) && service.activities.filter((a) => a.kind === 'claude').length === 1,
+        lv2 !== lv && Math.abs(mainNow - viewNow) <= 1 && viewNow >= mainLines - 1 && /Claude 추가 작업 실행 중/.test(actNow) && service.activities.filter((a) => a.kind === 'claude').length === 1,
         `본창 ${mainNow} / 다시 연 창 ${viewNow} / 새 창 ${lv2 !== lv} / 처음 ${mainLines} / 실행 ${service.activities.filter((a) => a.kind === 'claude').length} / 상태 "${actNow.slice(0, 40)}"`,
       );
       await vshot(lv2, 'log-window-reopened');

@@ -178,7 +178,7 @@ interface StoreData {
 const THEMES: ThemeChoice[] = ['system', 'light', 'dark'];
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v : undefined);
-const SECTIONS: SectionId[] = ['def', 'log', 'diff', 'verify'];
+const SECTIONS: SectionId[] = ['def', 'chat', 'log', 'diff', 'verify'];
 
 /** 범위를 벗어나거나 숫자가 아니면 기본값 */
 function fontSize(v: unknown, lim: { min: number; max: number; def: number }): number {
@@ -470,6 +470,16 @@ export class LocalStore {
 
   logFile(wp: string, ct: string, sessionId: string): string {
     return path.join(this.dir, 'logs', `${wp}_${ct}_${sessionId}.ndjson`);
+  }
+
+  /** CT의 세션 로그 파일. 여러 저장소가 함께 쓰는 폴더라 어느 저장소 것인지는 부르는 쪽에서 확인한다. */
+  sessionLogs(wp: string, ct: string): { sessionId: string; file: string }[] {
+    const dir = path.join(this.dir, 'logs');
+    const prefix = `${wp}_${ct}_`;
+    const names = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+    return names
+      .filter((n) => n.startsWith(prefix) && n.endsWith('.ndjson'))
+      .map((n) => ({ sessionId: n.slice(prefix.length, -'.ndjson'.length), file: path.join(dir, n) }));
   }
 
   verifyLogFile(wp: string, scope: string): string {

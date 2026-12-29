@@ -326,3 +326,18 @@ ul.plain { margin: 2px 0 4px; padding-left: 1.3em; }
 .lost-section p,
 .lost-section li { overflow-wrap: anywhere; min-width: 0; }
 .lost-section .mono { overflow-wrap: anywhere; word-break: break-all; }
+
+/* 작업 대화: 사용자 요청과 Claude 응답을 위치·테두리·이름으로 구분한다 */
+.chat { display: flex; flex-direction: column; gap: 1rem; max-height: 28rem; overflow: auto; }
+.chat-session { display: flex; flex-direction: column; gap: 0.5rem; }
+.chat-divider { color: var(--text-2); border-bottom: 1px solid var(--border-strong); padding-bottom: 0.2rem; }
+.chat-sys { color: var(--text-3); text-align: center; font-size: 0.88rem; }
+.chat-msg { max-width: 85%; padding: 0.45rem 0.7rem; border: 1px solid var(--border); border-radius: 8px; min-width: 0; }
+.chat-msg.user { align-self: flex-end; background: var(--accent-bg); border-color: var(--accent); }
+.chat-msg.claude { align-self: flex-start; background: var(--panel-2); }
+.chat-head { display: flex; align-items: center; flex-wrap: wrap; gap: 0.2rem 0.6rem; }
+.chat-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.section > .body > .chat + .revise { margin-top: 0.7rem; padding-top: 0.7rem; border-top: 1px solid var(--border); }
+.revise-hint { flex: 1 0 100%; font-size: 0.88rem; }
+.changes-note { display: flex; align-items: center; flex-wrap: wrap; gap: 0.3rem 0.7rem; padding: 0.4rem 0.85rem; background: var(--warn-bg); color: var(--warn); border-bottom: 1px solid var(--border); }
+.file .mark { flex: none; font-size: 0.86rem; color: var(--warn); font-weight: 600; }

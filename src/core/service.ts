@@ -6,11 +6,13 @@ import path from 'node:path';
 import {
   CLAUDE_LOGIN_REQUIRED,
   PACKAGE_SCOPE,
+  REVIEW_CHANGED,
   type Activity,
   type ActivityKind,
   type BranchSwitchView,
   type ChangedFile,
   type ChangesView,
+  type ConversationSession,
   type CompletedWp,
   type GuideStepView,
   type CommitRequest,
@@ -26,6 +28,7 @@ import {
   type ReviseRequest,
   type RunEvent,
   type RunEventMessage,
+  type RunRequest,
   type Snapshot,
   type StackStartPlan,
   type StackView,
@@ -35,10 +38,12 @@ import {
   type VerifyView,
 } from '../shared/types.js';
 import { ClaudeRun, claudeAuthStatus, resolveClaudeExe } from './claude.js';
+import { readSessionLog } from './conversation.js';
 import { findPr, gh, githubRepoFromUrl, listPrsForHead, resolveGh, viewPr, type PrDetail } from './gh.js';
 import { pickLinked, toPrView, withDetail } from './prlink.js';
 import { currentBranch, git, gitOk, headHash, refExists, status, type StatusEntry } from './git.js';
 import { ALWAYS_PROTECTED, hasBinaryExtension, looksBinary, makeClassifier, normalizePath } from './guard.js';
+import { repoKey } from './personal.js';
 import { buildRevisePrompt, buildTaskPrompt, SYSTEM_RULES } from './prompt.js';
 import { baseTrailerDone, deriveDone, resolveBaseRef, trailerCommits, TRAILER_PACKAGE, TRAILER_TASK, type DoneInfo } from './status.js';
 import { checkPrTitle, suggestPrTitle } from '../shared/prtitle.js';
@@ -46,7 +51,7 @@ import { anchorMergedInto, backupBranchName, resolveParentRef } from './stack.js
 import { LocalStore, type ParentPrRecord, type PrLinkRecord, type SessionRecord, type StackRecord } from './store.js';
 import { commitsIn, gitOpState, isAncestor, patchEquivalent, pushWithLease, revParse, runRebase } from './rebase.js';
 import { detectUnreal } from './unreal.js';
-import { treeFingerprint, VerifyRun } from './verify.js';
+import { treeFingerprint, treeState, VerifyRun, type TreeState } from './verify.js';
 import { loadWorkflow, type PackageDef, type TaskDef, type VerifyItem, type Workflow } from './workflow.js';
 
 /** 사용자에게 그대로 보여줄 수 있는 오류 */
@@ -100,7 +105,9 @@ const shortRef = (ref: string) => ref.replace(/^refs\/(remotes|heads)\//, '');
 export class WorkflowService extends EventEmitter {
   private root?: string;
   private wf?: Workflow;
-  private active?: { wp: string; ct: string; run: ClaudeRun };
+  private active?: { wp: string; ct: string; sessionId: string; run: ClaudeRun };
+  /** 마지막 실행의 로그가 파일에 모두 쓰일 때까지 (작업 대화가 마지막 응답을 빠뜨리지 않게) */
+  private logClosed: Promise<void> = Promise.resolve();
   private verifying?: { wp: string; scope: string; run: VerifyRun };
   private claudeExe?: string;
   private claudeError?: string;
@@ -739,11 +746,12 @@ export class WorkflowService extends EventEmitter {
     return (await gitOk(root, ['rev-parse', 'HEAD'])).trim();
   }
 
-  private async commitWithMessage(root: string, message: string, paths: string[]) {
+  /** paths가 없으면 지금 index를 그대로 Commit한다. */
+  private async commitWithMessage(root: string, message: string, paths?: string[]) {
     const msgFile = path.join(os.tmpdir(), `wf-commit-${crypto.randomUUID()}.txt`);
     fs.writeFileSync(msgFile, message, 'utf8');
     try {
-      const r = await git(root, ['commit', '-F', msgFile, '--', ...paths], { GIT_LITERAL_PATHSPECS: '1' });
+      const r = await git(root, ['commit', '-F', msgFile, ...(paths ? ['--', ...paths] : [])], { GIT_LITERAL_PATHSPECS: '1' });
       if (r.code !== 0) throw new UserError(`Commit하지 못했어요: ${(r.stderr || r.stdout).trim()}`);
     } finally {
       fs.rmSync(msgFile, { force: true });
@@ -819,7 +827,7 @@ export class WorkflowService extends EventEmitter {
       const { snap, pkg, task } = await this.runPreflight(root, wp, ct);
       // 기존 기록을 덮어쓰지 않는다. 실패한 기록은 [새 세션으로 다시 실행]으로만 보관 후 다시 시작한다.
       if (this.store.getSession(root, wp, ct)) {
-        throw new UserError(`${ct}에 이전 실행 기록이 있어요. [수정 요청]으로 이어가거나, 실패한 실행이면 [새 세션으로 다시 실행]을 쓰세요.`);
+        throw new UserError(`${ct}에 이전 실행 기록이 있어요. [추가 작업]으로 이어가거나, 실패한 실행이면 [새 세션으로 다시 실행]을 쓰세요.`);
       }
       await this.requireClaudeLogin();
       const sessionId = crypto.randomUUID();
@@ -838,7 +846,7 @@ export class WorkflowService extends EventEmitter {
       const rec = this.store.getSession(root, wp, ct);
       if (!rec) throw new UserError(`${ct}에 다시 실행할 실행 기록이 없어요. [Claude 실행]을 쓰세요.`);
       if (rec.sessionId !== expectedSessionId) throw new UserError('확인한 이후 실행 기록이 바뀌었어요. 화면을 새로 고친 뒤 다시 시도하세요.');
-      if (rec.lastOutcome === 'success') throw new UserError(`${ct}의 마지막 실행은 성공했어요. 변경을 검토하거나 [수정 요청]을 쓰세요.`);
+      if (rec.lastOutcome === 'success') throw new UserError(`${ct}의 마지막 실행은 성공했어요. 변경을 검토하거나 [추가 작업]을 쓰세요.`);
       const [branch, head, entries] = await Promise.all([currentBranch(root), headHash(root), status(root)]);
       const blockers = this.retryBlockers(rec, branch, head, entries.map((e) => e.path));
       if (blockers.length) throw new UserError(`새 세션으로 다시 실행할 수 없어요. ${blockers.join(' ')}`);
@@ -875,6 +883,7 @@ export class WorkflowService extends EventEmitter {
     await this.requireClaudeLogin();
 
     const parts: string[] = [];
+    let attachedCheck: string | undefined;
     const allowPaths = req.allowPaths.map(normalizePath).filter(Boolean);
     if (allowPaths.length) {
       const classify = makeClassifier(task.allow, this.protectedFor(pkg));
@@ -889,11 +898,12 @@ export class WorkflowService extends EventEmitter {
       const v = this.store.getVerify(root, wp, ct);
       const failed = v?.results.find((r) => r.outcome !== 'passed' && r.outcome !== 'skipped');
       if (!failed) throw new UserError('첨부할 검증 실패 로그가 없어요.');
+      attachedCheck = failed.name;
       const lines = failed.tail.trimEnd().split(/\r?\n/).slice(-FAILURE_LOG_LINES).join('\n');
       parts.push(`검증 "${failed.name}" (\`${failed.command}\`)이 실패했다 (종료 코드 ${failed.exitCode}). 마지막 출력:\n\`\`\`\n${lines}\n\`\`\``);
     }
-    if (!parts.length) throw new UserError('수정 요청 내용을 입력하세요.');
-    this.launch(root, pkg, task, rec.sessionId, true, buildRevisePrompt(parts.join('\n\n')));
+    if (!parts.length) throw new UserError('추가 작업 내용을 입력하세요.');
+    this.launch(root, pkg, task, rec.sessionId, true, buildRevisePrompt(parts.join('\n\n')), { text: req.text.trim(), attachedCheck, allowPaths });
   }
 
   cancel(): void {
@@ -901,7 +911,7 @@ export class WorkflowService extends EventEmitter {
     this.active.run.cancel();
   }
 
-  private launch(root: string, pkg: PackageDef, task: TaskDef, sessionId: string, resume: boolean, prompt: string) {
+  private launch(root: string, pkg: PackageDef, task: TaskDef, sessionId: string, resume: boolean, prompt: string, request?: RunRequest) {
     const protect = this.protectedFor(pkg);
     const allow = this.allowFor(root, pkg, task);
     const run = new ClaudeRun({
@@ -917,14 +927,16 @@ export class WorkflowService extends EventEmitter {
       model: this.wf!.project.claude.model,
       timeoutMs: this.wf!.project.claude.timeoutMinutes * 60_000,
       logFile: this.store.logFile(pkg.id, task.id, sessionId),
+      logInfo: { repo: repoKey(root), request },
       classify: makeClassifier(allow, protect),
     });
-    this.active = { wp: pkg.id, ct: task.id, run };
-    const actId = this.beginActivity({ kind: 'claude', label: resume ? 'Claude 수정 요청 실행 중' : 'Claude 실행 중', wp: pkg.id, target: task.id, cancellable: true });
+    this.active = { wp: pkg.id, ct: task.id, sessionId, run };
+    const actId = this.beginActivity({ kind: 'claude', label: resume ? 'Claude 추가 작업 실행 중' : 'Claude 실행 중', wp: pkg.id, target: task.id, cancellable: true });
     run.on('event', (event: RunEvent) => {
       if (event.type !== 'started' && event.type !== 'done') this.touchActivity(actId);
       if (event.type === 'done') {
         this.active = undefined;
+        this.logClosed = run.logClosed;
         this.endActivity(actId);
         const rec = this.store.getSession(root, pkg.id, task.id);
         if (rec) this.store.setSession(root, pkg.id, task.id, { ...rec, runs: rec.runs + 1, lastOutcome: event.outcome });
@@ -946,6 +958,29 @@ export class WorkflowService extends EventEmitter {
       }
     });
     run.start();
+  }
+
+  /**
+   * CT의 작업 대화. 세션별 실행 로그에서 읽어 시간순으로 돌려준다. 로그 폴더는 저장소끼리 함께 쓰므로
+   * 로그에 이 저장소가 적혀 있거나, (이전 버전 로그) 이 저장소의 현재·보관 세션 기록에 있는 것만 보여 준다.
+   */
+  async conversation(wp: string, ct: string): Promise<ConversationSession[]> {
+    const root = this.requireRoot();
+    await this.logClosed;
+    const current = this.store.getSession(root, wp, ct)?.sessionId;
+    const archived = new Set(this.store.archivedSessions(root, wp, ct).map((a) => a.sessionId));
+    const out: ConversationSession[] = [];
+    for (const { sessionId, file } of this.store.sessionLogs(wp, ct)) {
+      const log = await readSessionLog(file);
+      if (!log?.turns.length) continue;
+      const known = sessionId === current || archived.has(sessionId);
+      if (log.repo ? log.repo !== repoKey(root) : !known) continue;
+      const turns = log.turns.map((t) => ({ ...t }));
+      const last = turns[turns.length - 1];
+      if (!last.outcome && this.active?.sessionId === sessionId) last.running = true;
+      out.push({ sessionId, status: sessionId === current ? 'current' : archived.has(sessionId) ? 'archived' : 'closed', turns });
+    }
+    return out.sort((a, b) => a.turns[0].startedAt.localeCompare(b.turns[0].startedAt));
   }
 
   // ───────────────────────── 검증 ─────────────────────────
@@ -1021,19 +1056,54 @@ export class WorkflowService extends EventEmitter {
 
   // ───────────────────────── 변경 검토·Commit ─────────────────────────
 
+  /** 파일별 Diff 캐시. 내용이 같은 파일은 다시 읽지 않는다 (창 포커스마다 조회하므로). */
+  private diffCache = new Map<string, { key: string; binary: boolean; diff: string }>();
+  /** 캐시를 쓰지 않고 실제로 Diff를 읽은 횟수 */
+  private diffReads = 0;
+
   /** 현재 작업 트리 변경과 Commit 차단 사유 */
   async changes(wp: string, ct: string): Promise<ChangesView> {
+    return (await this.review(wp, ct)).view;
+  }
+
+  /**
+   * 변경 파일과, 그 내용을 나타내는 작업 트리 지문을 함께 읽는다.
+   * Diff를 읽는 도중 파일이 바뀌면 화면의 내용과 지문이 어긋나므로 다시 읽고, 계속 바뀌면 stable=false로 알린다.
+   */
+  private async readChanges(root: string, describe: (e: StatusEntry, t: TreeState) => Promise<ChangedFile>) {
+    let tree = await treeState(root);
+    for (let i = 0; ; i++) {
+      const files: ChangedFile[] = [];
+      const before = this.diffReads;
+      for (const e of tree.entries) {
+        // 스테이징 기록만 남고 내용은 HEAD로 되돌아온 파일은 변경이 아니다.
+        const staged = e.x !== ' ' && e.x !== '?';
+        if (staged && !tree.versions.has(e.path) && !(e.origPath && tree.versions.has(e.origPath))) continue;
+        files.push(await describe(e, tree));
+      }
+      const paths = new Set(files.map((f) => f.path));
+      for (const p of this.diffCache.keys()) if (!paths.has(p)) this.diffCache.delete(p);
+      if (this.diffReads === before) return { tree, files, stable: true };
+      const after = await treeState(root);
+      if (after.fingerprint === tree.fingerprint) return { tree, files, stable: true };
+      if (i >= 2) return { tree, files, stable: false };
+      tree = after;
+    }
+  }
+
+  private async review(wp: string, ct: string): Promise<{ view: ChangesView; paths: string[] }> {
     const root = this.requireRoot();
     this.reload();
     const { pkg, task } = this.find(wp, ct);
     const extra = this.store.getSession(root, wp, ct)?.extraAllow ?? [];
     const classify = makeClassifier(task.allow, this.protectedFor(pkg));
     const classifyExtra = makeClassifier([...task.allow, ...extra], this.protectedFor(pkg));
-    const entries = await status(root);
-    const files: ChangedFile[] = [];
-    for (const e of entries) files.push(await this.describeChange(root, e, classify, classifyExtra));
+    const { tree, files, stable } = await this.readChanges(root, (e, t) => this.describeChange(root, e, t, classify, classifyExtra));
+    const { head } = tree;
+    const branch = await currentBranch(root);
 
     const blockers: string[] = [];
+    if (!stable) blockers.push('파일이 계속 바뀌고 있어 변경 목록을 확정하지 못했어요. 저장이 끝난 뒤 새로고침하세요.');
     const b = this.busy();
     if (b) blockers.push(b);
     const op = await gitOpState(root);
@@ -1041,7 +1111,6 @@ export class WorkflowService extends EventEmitter {
     const rec = this.store.getSession(root, wp, ct);
     if (!rec) blockers.push('이 작업의 Claude 실행 기록이 없어요.');
     else {
-      const [branch, head] = await Promise.all([currentBranch(root), headHash(root)]);
       if (branch !== rec.branch) blockers.push(`브랜치가 실행 중에 바뀌었어요 (${rec.branch} → ${branch}).`);
       if (head !== rec.startHead) blockers.push(`HEAD가 실행 중에 바뀌었어요 (${rec.startHead.slice(0, 7)} → ${head.slice(0, 7)}).`);
     }
@@ -1052,14 +1121,21 @@ export class WorkflowService extends EventEmitter {
     if (plan.length) blockers.push(`계획 파일 변경이 섞여 있어요: ${plan.map((f) => f.path).join(', ')}. 작업 Commit과 분리해 주세요.`);
     const protectedFiles = files.filter((f) => f.category === 'protected' && !plan.includes(f)).map((f) => f.path);
 
-    const verify = await this.verifyView(wp, ct);
+    const verify = await this.verifyView(wp, ct, tree.fingerprint);
     if (!verify.passed) {
       if (!verify.results) blockers.push('검증을 아직 실행하지 않았어요.');
       else if (!verify.fresh) blockers.push('검증 이후 변경이 생겼어요. 검증을 다시 실행하세요.');
       else blockers.push('검증을 통과하지 못했어요.');
     }
 
-    return {
+    // 스테이징 기록만 남은 경로까지 넣어야 Commit할 때 index가 화면의 내용과 같아진다.
+    const paths = [...new Set(tree.entries.flatMap((e) => (e.origPath ? [e.path, e.origPath] : [e.path])))];
+    const view: ChangesView = {
+      root,
+      branch,
+      head,
+      dirty: tree.entries.length > 0,
+      fingerprint: stable ? tree.fingerprint : '',
       files,
       blockers,
       needsOutOfScopeApproval: files.some((f) => f.category === 'outOfScope'),
@@ -1069,11 +1145,13 @@ export class WorkflowService extends EventEmitter {
       commitSubject: task.title,
       commitTrailers: [`${TRAILER_PACKAGE}: ${pkg.id}`, `${TRAILER_TASK}: ${task.id}`],
     };
+    return { view, paths };
   }
 
   private async describeChange(
     root: string,
     e: StatusEntry,
+    tree: TreeState,
     classify: ReturnType<typeof makeClassifier>,
     classifyExtra: ReturnType<typeof makeClassifier>,
   ): Promise<ChangedFile> {
@@ -1098,9 +1176,17 @@ export class WorkflowService extends EventEmitter {
     const extraAllowed = base === 'outOfScope' && withExtra === 'allowed';
     const category = extraAllowed ? 'allowed' : base;
 
+    const version = [e.path, e.origPath].map((x) => (x ? (tree.versions.get(x) ?? 'same') : '')).join('|');
+    const file = { path: p, origPath: e.origPath ? normalizePath(e.origPath) : undefined, status: st, category, extraAllowed, version };
+    const key = JSON.stringify([root, tree.head, e.x === '?', e.origPath, version]);
+    const hit = this.diffCache.get(p);
+    if (hit?.key === key) return { ...file, binary: hit.binary, diff: hit.diff };
+    this.diffReads++;
+
     let binary = hasBinaryExtension(p);
     let diff = '';
-    if (e.x === '?') {
+    // 확장자로 바이너리임을 알면 내용을 읽지 않는다 (큰 에셋).
+    if (e.x === '?' && !binary) {
       try {
         const buf = fs.readFileSync(path.join(root, p));
         if (!binary && looksBinary(buf)) binary = true;
@@ -1121,7 +1207,8 @@ export class WorkflowService extends EventEmitter {
     }
     if (binary) diff = '';
     if (diff.length > MAX_DIFF_CHARS) diff = diff.slice(0, MAX_DIFF_CHARS) + '\n… (너무 길어 생략)';
-    return { path: p, origPath: e.origPath ? normalizePath(e.origPath) : undefined, status: st, category, extraAllowed, binary, diff };
+    this.diffCache.set(p, { key, binary, diff });
+    return { ...file, binary, diff };
   }
 
   /** 승인 후 trailer Commit. 검사를 다시 수행하고 통과해야 Commit한다. Push는 하지 않는다. */
@@ -1132,7 +1219,9 @@ export class WorkflowService extends EventEmitter {
     this.requireNotMerged(root, wp);
     this.requireNoLostBefore(pkg, ct, await this.lostAfterRebase(root, pkg));
     this.requireGuideClear(pkg, ct, await this.guideView(root, pkg, await deriveDone(root, pkg, this.wf!.project), false));
-    const view = await this.changes(wp, ct);
+    const { view, paths } = await this.review(wp, ct);
+    // 검토하지 않은 변경이 섞이지 않게, 다른 조건보다 먼저 화면에서 본 내용 그대로인지 확인한다.
+    if (!req.reviewed || req.reviewed !== view.fingerprint) throw new UserError(REVIEW_CHANGED);
     if (view.blockers.length) throw new UserError(view.blockers.join(' '));
     if (view.needsOutOfScopeApproval && !req.approveOutOfScope) throw new UserError('범위 밖 변경을 승인해야 Commit할 수 있어요.');
     if (view.protectedFiles.length && !req.approveProtected) {
@@ -1144,14 +1233,13 @@ export class WorkflowService extends EventEmitter {
     if (unchecked.length) throw new UserError(`사람이 확인할 항목을 체크하세요: ${unchecked.join(', ')}`);
     const subject = req.subject.replace(/\s+/g, ' ').trim() || view.commitSubject;
 
-    const paths = new Set<string>();
-    for (const f of view.files) {
-      paths.add(f.path);
-      if (f.origPath) paths.add(f.origPath);
-    }
     return this.gitTask('commit', 'Commit 중', { wp, target: ct }, async () => {
       await gitOk(root, ['add', '-A', '--', ...paths], { GIT_LITERAL_PATHSPECS: '1' });
-      await this.commitWithMessage(root, `${ct}: ${subject}\n\n${view.commitTrailers.join('\n')}\n`, [...paths]);
+      // 스테이징하는 사이에 바뀐 내용이 섞이지 않았는지 확인하고, 확인한 index를 그대로 Commit한다 (경로를 넘기면 git이 파일을 다시 읽는다).
+      // 다르면 멈추기만 하고 파일이나 스테이징은 되돌리지 않는다.
+      const unstaged = await gitOk(root, ['diff', '--name-only', '--no-ext-diff', '--ignore-submodules=dirty']);
+      if (unstaged.trim() || (await treeFingerprint(root)) !== req.reviewed) throw new UserError(REVIEW_CHANGED);
+      await this.commitWithMessage(root, `${ct}: ${subject}\n\n${view.commitTrailers.join('\n')}\n`);
 
       const hash = (await gitOk(root, ['rev-parse', 'HEAD'])).trim();
       const check = (await gitOk(root, ['log', '-1', `--format=%(trailers:key=${TRAILER_TASK},valueonly)`])).trim();
