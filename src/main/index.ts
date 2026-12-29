@@ -19,7 +19,11 @@ import { runGuideSmoke } from './smoke-guide.js';
 import { runFollowupSmoke } from './smoke-followup.js';
 
 // 스모크 테스트로 켜졌으면 테스트 모드: 실제(유료) Claude·로그인을 쓰지 않는다 (WF_CLAUDE_EXE에 fake가 없으면 실패).
-if (process.argv.some((a) => a.startsWith('--smoke'))) process.env.WF_TEST = '1';
+if (process.argv.some((a) => a.startsWith('--smoke'))) {
+  process.env.WF_TEST = '1';
+  // 테스트 창이 다른 창에 가려져도 화면 갱신(부드러운 스크롤·타이머)이 멈추지 않게 한다. 일반 실행에는 적용하지 않는다.
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+}
 
 let win: BrowserWindow | undefined;
 let service: WorkflowService;

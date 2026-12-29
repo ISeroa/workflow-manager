@@ -1,6 +1,6 @@
 # Current Status
 
-기준: 2026-10-23, Asia/Seoul
+기준: 2026-12-29, Asia/Seoul
 
 ## 저장소 상태
 
@@ -17,8 +17,10 @@
 - PR Merge 기반 WP 완료 처리
 - PR 제목 규칙
 - Unreal Editor Guide
-- Editor Guide 체크 부분 갱신 (중간 체크는 카드만 갱신, 완료·완료 취소 때만 전체 갱신, 미커밋)
-- 작업 대화(같은 세션 추가 작업), 포커스 복귀 기반 외부 변경 동기화, 검토 내용 지문 기반 Commit 차단 (2026-12-26, 미커밋)
+- Editor Guide 체크 부분 갱신 (중간 체크는 카드만 갱신, 완료·완료 취소 때만 전체 갱신)
+- 작업 대화(같은 세션 추가 작업), 포커스 복귀 기반 외부 변경 동기화, 검토 내용 지문 기반 Commit 차단 (2026-12-26)
+- Claude 로그인 확인과 실패 세션의 새 세션 재실행
+- Smoke 창 가림 방지 (`--smoke*` 실행에서만 Chromium 창 가림 감지를 끔)
 - 설정 저장, Viewer, 실행 상태 UI
 - fake Claude 격리와 `spawn EFTYPE` 제거
 - 기능별 E2E와 Electron Smoke
@@ -47,6 +49,10 @@
 
 - `smoke:guide` step 5는 다른 스모크와 동시에 실행했을 때 한 번 실패했고(27/28) 단독 재실행에서 통과했다. PR 화면이 다시 조회되는 순간과 클릭이 겹친 것으로 보이며 원인은 `확인 필요`다.
 
+창 가림 방지 적용 후 실행 (2026-12-29): `typecheck` 통과, `smoke:guide` 28/28, `smoke:view` 61/61, `smoke:ui` 15/15, `smoke:followup` 29/29, `smoke:settings` 14/14, `smoke:complete` 13/13, `smoke:recovery` 8/8, `smoke:stack` 9/9, `smoke:rebase` 17/17. `smoke:doctor`는 실행하지 않았다.
+
+- `smoke:prtitle`은 5/6으로 실패한다. PR 생성 버튼이 잠시 비활성인 순간에 테스트가 클릭해 클릭이 무시된다. 창 가림 방지 설정을 빼도 똑같이 실패한다. 버튼이 다시 비활성이 되는 이유는 `확인 필요`다.
+
 전체 회귀 뒤 fake Claude `EFTYPE` 제거를 적용했고 `typecheck`, `e2e:isolation`, `smoke:doctor`를 다시 통과했다.
 
 ## 남은 결정과 한계
@@ -61,5 +67,5 @@
 ## 다음 순서
 
 1. `smoke:doctor` winget 실행 격리 설계
-2. 변경 Diff 검토와 Commit 범위 결정
+2. `smoke:prtitle`의 PR 생성 버튼 클릭 시점 문제 수정
 3. 승인 후 실제 GitHub 통합 검증
