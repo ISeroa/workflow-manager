@@ -114,6 +114,11 @@ type Draft = { text?: string; attach?: boolean; subject?: string };
 /** Commit 전 확인 체크. 확인할 때의 작업 트리 내용(fp)이 지금과 같을 때만 유효하다. */
 type Approval = { fp: string; oos: boolean; prot: boolean; binary: boolean; manual: string[] };
 const NO_APPROVAL: Approval = { fp: '', oos: false, prot: false, binary: false, manual: [] };
+/** PR 준비 여부에 영향을 주는 저장소 상태. 같으면 이전에 조회한 PR 정보를 계속 보여 줘도 된다. */
+const prBasis = (s: Snapshot, wp: string) => {
+  const p = s.packages.find((x) => x.id === wp);
+  return JSON.stringify([s.root, s.branch, s.head, s.clean, s.errors, s.remote, s.gitOp, { ...p, id: wp, pr: [p?.pr?.state ?? 'none', p?.pr?.number] }]);
+};
 /** 마지막으로 본 뒤 더 바뀐 파일 */
 type Marks = { files: Record<string, 'new' | 'changed'>; removed: number };
 
@@ -619,6 +624,8 @@ export function App() {
           if (e.type === 'done') next.outcome = e.outcome;
           return { ...prev, [k]: next };
         });
+        // 통합 검증 결과는 snapshot에 없으므로, 이전 검증으로 만든 PR 정보는 여기서 버린다.
+        if (e.type === 'done' && msg.scope === PACKAGE_SCOPE) setPr(null);
         if (e.type === 'started' || e.type === 'done') refresh();
       }),
     [refresh],
@@ -751,9 +758,16 @@ export function App() {
   }, [viewKey, task?.state, task?.session?.sessionId, chatTick]);
   const chatSessions = chat?.key === viewKey ? chat.sessions : undefined;
 
+  /** 지금 보여 주는 PR 정보를 조회했을 때의 저장소 상태 (prBasis) */
+  const prShownFor = useRef('');
+
   // 검토 상태면 변경 목록을, PR 화면이면 PR 상태를 불러온다.
   useEffect(() => {
-    setPr(null);
+    // PR 확인처럼 PR 준비 조건이 그대로인 갱신이면 새 정보가 올 때까지 기존 정보를 유지한다 (버튼이 잠깐 꺼지지 않게).
+    // 조건이 바뀌었으면 이전의 "준비됨"이 남지 않게 비운다. 생성 직전에는 서비스가 다시 검사한다.
+    const basis = snap && sel?.ct === PACKAGE_SCOPE ? prBasis(snap, sel.wp) : '';
+    if (!basis || prShownFor.current !== basis) setPr(null);
+    prShownFor.current = basis;
     // 다른 대상으로 바뀌었으면 진행 중이던 변경 조회 결과는 쓰지 않는다.
     loadSeq.current++;
     setChangesLoading(false);
@@ -763,7 +777,8 @@ export function App() {
     if (sel.ct === PACKAGE_SCOPE && !snap.packages.some((x) => x.id === sel.wp)) return;
     if (sel.ct === PACKAGE_SCOPE) {
       call(window.wf.prView(sel.wp), setError).then((v) => {
-        if (!alive || !v) return;
+        if (!alive) return;
+        if (!v) return setPr(null);
         setPr(v);
         setPrSeen((prev) => ({ ...prev, [sel.wp]: v.existing }));
         if (!prEdited.title) setPrTitle(v.title);
@@ -1308,6 +1323,8 @@ export function App() {
     act(async () => {
       const r = await call(window.wf.createPr(sel.wp, { title: prTitle, body: prBody, draft: prDraft, manualChecked }), setError);
       if (r) {
+        // 만든 PR이 조회되기 전에 [PR 생성]이 다시 켜지지 않게 한다.
+        setPr(null);
         setPrUrl(r.url);
         setNotice(`PR을 만들었어요: ${r.url}`);
       }

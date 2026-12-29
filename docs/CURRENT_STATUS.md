@@ -35,7 +35,7 @@
 - `e2e:rebase`: 74/74
 - `e2e:stack`: 83/83
 - `smoke:guide`: 28/28, 캡처 5/5 (2026-11-27, 중간 체크 전체 갱신 0회·완료/완료 취소 1회 확인)
-- `smoke:prtitle`: 6/6
+- `smoke:prtitle`: 7/7
 - `smoke:complete`: 13/13
 - `smoke:stack`: 9/9
 - `smoke:rebase`: 17/17
@@ -51,7 +51,7 @@
 
 창 가림 방지 적용 후 실행 (2026-12-29): `typecheck` 통과, `smoke:guide` 28/28, `smoke:view` 61/61, `smoke:ui` 15/15, `smoke:followup` 29/29, `smoke:settings` 14/14, `smoke:complete` 13/13, `smoke:recovery` 8/8, `smoke:stack` 9/9, `smoke:rebase` 17/17. `smoke:doctor`는 실행하지 않았다.
 
-- `smoke:prtitle`은 5/6으로 실패한다. PR 생성 버튼이 잠시 비활성인 순간에 테스트가 클릭해 클릭이 무시된다. 창 가림 방지 설정을 빼도 똑같이 실패한다. 버튼이 다시 비활성이 되는 이유는 `확인 필요`다.
+- `smoke:prtitle`이 간헐적으로 실패하던 원인은 앱 시작 때의 PR 확인이 끝나면서 PR 정보를 비워 `PR 생성` 버튼이 잠시 꺼진 것이다. PR 준비 조건이 그대로인 갱신에서는 기존 정보를 유지하게 고치고 회귀 검사를 추가했다 (2026-12-29). 수정 후 `typecheck`, `smoke:prtitle` 7/7과 위 Smoke 9종을 다시 통과했다.
 
 전체 회귀 뒤 fake Claude `EFTYPE` 제거를 적용했고 `typecheck`, `e2e:isolation`, `smoke:doctor`를 다시 통과했다.
 
@@ -67,5 +67,4 @@
 ## 다음 순서
 
 1. `smoke:doctor` winget 실행 격리 설계
-2. `smoke:prtitle`의 PR 생성 버튼 클릭 시점 문제 수정
-3. 승인 후 실제 GitHub 통합 검증
+2. 승인 후 실제 GitHub 통합 검증

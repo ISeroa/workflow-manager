@@ -48,6 +48,19 @@ export async function runPrTitleSmoke(win: BrowserWindow, service: WorkflowServi
   const typeTitle = (v: string) =>
     js(`(() => { const el = ${q('pr-title')}; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, ${JSON.stringify(v)}); el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
 
+  // 앱 시작 때의 PR 확인이 PR 화면을 보는 도중에 끝나게 하려고, 확인 결과를 releaseCheck()까지 붙잡아 둔다.
+  let releaseCheck = () => {};
+  const held = new Promise<void>((r) => (releaseCheck = r));
+  const checkPrs = service.checkPrs.bind(service);
+  service.checkPrs = async (...a) => {
+    const r = await checkPrs(...a);
+    await held;
+    return r;
+  };
+  let prViews = 0;
+  const prView = service.prView.bind(service);
+  service.prView = (...a) => prView(...a).finally(() => prViews++);
+
   try {
     await service.openRepo(repo);
     await new Promise<void>((r) => (win.webContents.isLoading() ? win.webContents.once('did-finish-load', () => r()) : r()));
@@ -59,6 +72,15 @@ export async function runPrTitleSmoke(win: BrowserWindow, service: WorkflowServi
     record('제목 아래 규칙 표시 + 규칙에 맞음', (await text('pr-title-rule')).includes('Conventional Commits') && (await text('pr-title-ok')).includes('규칙에 맞아요'), await text('pr-title-rule'));
     await js(`${q('manual-README 미리보기에서 예시가 보기 좋게 표시된다')}.click()`);
     await waitFor('PR 생성 버튼 활성', `${q('pr-create')} && !${q('pr-create')}.disabled`);
+    // PR 확인이 끝나 PR 정보를 다시 읽는 동안에도 버튼이 꺼지지 않는다.
+    await js(`(() => { window.__off = 0; new MutationObserver(() => { if (${q('pr-create')}?.disabled !== false) window.__off++; }).observe(document.body, { subtree: true, childList: true, attributes: true }); })()`);
+    const before = prViews;
+    releaseCheck();
+    await waitFor('PR 확인 끝', `!${q('pr-checking')}`);
+    for (const t0 = Date.now(); prViews === before && Date.now() - t0 < 30_000; ) await sleep(50);
+    await sleep(300);
+    const off = await js<number>('window.__off');
+    record('PR 확인으로 갱신하는 동안에도 PR 생성 버튼 유지', off === 0 && prViews > before, `비활성 ${off}회, 다시 조회 ${prViews - before}회`);
     await typeTitle('Update math utils');
     await waitFor('형식 오류 표시', q('pr-title-error'));
     const err = await text('pr-title-error');
