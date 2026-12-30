@@ -1,11 +1,11 @@
 # Current Status
 
-기준: 2026-12-29, Asia/Seoul
+기준: 2026-12-30, Asia/Seoul
 
 ## 저장소 상태
 
 - 저장소: `D:\GameDevelop\workflow_manager`
-- 브랜치: `main`
+- 브랜치: `feat/wp-t3st-math-utils`
 - 기능 변경은 Core, Electron/UI, 테스트 계층으로 나누어 Commit했다.
 - Push와 PR 생성은 하지 않았다.
 - 보존된 단계별 patch는 메인 체크아웃에 다시 적용하지 않는다.
@@ -21,6 +21,8 @@
 - 작업 대화(같은 세션 추가 작업), 포커스 복귀 기반 외부 변경 동기화, 검토 내용 지문 기반 Commit 차단 (2026-12-26)
 - Claude 로그인 확인과 실패 세션의 새 세션 재실행
 - Smoke 창 가림 방지 (`--smoke*` 실행에서만 Chromium 창 가림 감지를 끔)
+- 한도 초기화 후 자동 재개와 자동 검증 결과·시작 오류 표시 (2026-12-29)
+- 앱 안의 Codex WP 설계, 초안 미리 보기, 새 브랜치 등록 (2026-12-29)
 - 설정 저장, Viewer, 실행 상태 UI
 - fake Claude 격리와 `spawn EFTYPE` 제거
 - 기능별 E2E와 Electron Smoke
@@ -53,6 +55,12 @@
 
 - `smoke:prtitle`이 간헐적으로 실패하던 원인은 앱 시작 때의 PR 확인이 끝나면서 PR 정보를 비워 `PR 생성` 버튼이 잠시 꺼진 것이다. PR 준비 조건이 그대로인 갱신에서는 기존 정보를 유지하게 고치고 회귀 검사를 추가했다 (2026-12-29). 수정 후 `typecheck`, `smoke:prtitle` 7/7과 위 Smoke 9종을 다시 통과했다.
 
+한도 초기화 후 자동 재개와 앱 안의 Codex WP 설계 반영 후 실행 (2026-12-29): `typecheck` 통과, `e2e:resume` 48/48, `e2e:codex` 75/75, `e2e:retry` 31/31, `e2e:guide` 74/74, `e2e:isolation` 13/13, `e2e:followup` 44/44, `e2e:prtitle` 20/20, `e2e:complete` 28/28, `e2e:rebase` 74/74, `e2e:stack` 83/83, `smoke:resume` 12/12, `smoke:design` 13/13, `smoke:guide` 28/28, `smoke:followup` 29/29, `smoke:stack` 9/9, `smoke:recovery` 8/8, `smoke:rebase` 17/17, `smoke:view` 63/63, `smoke:complete` 13/13, `smoke:prtitle` 7/7, `smoke:settings` 14/14, `smoke:doctor` 11/11, `smoke:ui` 15/15.
+
+Codex 설계 기준 전달, 모델 사전 확인, 진행 표시 수정 후 실행 (2026-12-30): `typecheck` 통과, `e2e:codex` 98/98, `e2e:resume` 48/48, `e2e:retry` 31/31, `e2e:guide` 74/74 (재실행), `e2e:isolation` 13/13, `e2e:followup` 44/44, `e2e:prtitle` 20/20, `e2e:complete` 28/28, `e2e:rebase` 74/74, `e2e:stack` 83/83, `smoke:design` 15/15, `smoke:ui` 15/15, `smoke:doctor` 11/11, `smoke:settings` 14/14. 나머지 smoke는 다시 실행하지 않았다.
+
+코드 리뷰에서 찾은 9건(재개 예약의 취소·권한 회수·일시 오류 재시도·시계 차이, 초안 저장 실패와 편집 보존, base 누락, 다른 드라이브 worktree 등록, Codex 요청 구분) 수정 후 실행 (2026-12-30): `typecheck` 통과, `e2e:resume` 59/59, `e2e:codex` 109/109, `e2e:retry` 31/31, `e2e:guide` 74/74, `e2e:isolation` 13/13, `e2e:followup` 44/44, `e2e:prtitle` 20/20, `e2e:complete` 28/28, `e2e:rebase` 74/74, `e2e:stack` 83/83, `smoke:design` 16/16, `smoke:resume` 12/12, `smoke:ui` 15/15, `smoke:guide` 28/28, `smoke:followup` 29/29, `smoke:stack` 9/9, `smoke:recovery` 8/8, `smoke:rebase` 17/17, `smoke:view` 63/63, `smoke:complete` 13/13, `smoke:prtitle` 7/7, `smoke:settings` 14/14, `smoke:doctor` 11/11. 다른 드라이브 worktree는 `EXDEV` 오류를 흉내 내 확인했고 실제 두 드라이브로는 확인하지 않았다.
+
 전체 회귀 뒤 fake Claude `EFTYPE` 제거를 적용했고 `typecheck`, `e2e:isolation`, `smoke:doctor`를 다시 통과했다.
 
 ## 남은 결정과 한계
@@ -60,6 +68,10 @@
 - `smoke:doctor`가 실제 `winget`을 실행하는 경로의 격리
 - 실제 Unreal Editor 검증 (대형 저장소·대형 에셋에서 포커스 동기화에 걸리는 시간 포함)
 - 실제 Claude E2E
+- 실제 Claude의 한도 거절(`rate_limit_event` `rejected`) 응답과 그 뒤 재개. 공식 스키마에 맞춘 fake 이벤트로만 확인했다
+- 실제 Codex: 2026-12-30 LB에서 codex-cli 0.180.0·`gpt-6.2-sol`로 설계 요청을 두 번(기준 전달 수정 전후 1회씩) 보내 각각 약 1분 만에 초안을 받았고, 등록 전 검사 오류가 없었다 (`before: PR` 단계 없음 경고 1건, LB·LB-wiki 변경 없음). 수정 뒤에는 저장소 파일을 모두 기준 Commit(`origin/master`)에서 읽었다. Git에 올리지 않은 `CLAUDE.md`를 작업 트리에서 읽으라는 안내는 그 뒤에 추가해 실제 모델로 확인하지 않았다. 스레드 이어가기, 대화로 초안 수정, 실제 등록도 확인하지 않았다
+- `e2e:guide`가 다른 테스트와 동시에 돌 때 테스트의 `git checkout`이 `index.lock`과 겹쳐 한 번 중단됐다. 단독 재실행은 74/74 통과했다
+- 실제 LB에서 WP 등록부터 첫 CT 빌드까지
 - 별도 승인 후 실제 GitHub PR·Merge 통합 검증
 - 앱 밖에서 시작한 Rebase
 - 로컬에만 저장되는 기록의 다른 PC 공유

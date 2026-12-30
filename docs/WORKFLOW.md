@@ -11,13 +11,27 @@ Push, PR 생성 또는 작업 트리 유사성만으로 완료를 추정하지 �
 
 ## 기본 흐름
 
-1. 기본 브랜치에서 `.workflow/changes/WP-XXXX/` 계획을 작성한다.
-2. 앱에서 WP 작업 브랜치와 계획 Commit을 준비한다.
+1. 앱의 `새 WP`에서 Codex와 계획을 설계해 새 브랜치에 등록하거나, 기본 브랜치에서 `.workflow/changes/WP-XXXX/` 계획을 직접 작성한다.
+2. 앱에서 설계했으면 `계획 변경 Commit`을, 직접 작성했으면 `작업 시작`을 눌러 작업 브랜치와 계획 Commit을 준비한다.
 3. 다음 CT를 Claude에 실행한다.
 4. Diff, 자동 검증, 사람 확인 항목을 검토한다.
 5. 승인한 CT만 Commit·Push한다.
 6. 모든 CT와 Editor Guide를 마치면 통합 검증 후 PR을 준비한다.
 7. GitHub에서 Merge한 뒤 앱이 실제 `MERGED`를 확인하면 WP가 완료된다.
+
+## 앱에서 만든 WP 초안
+
+초안은 기준 브랜치 Commit의 `.workflow`와 합쳐 기존 로더로 검사한다. 외부에서 작성한 WP보다 다음을 더 엄격하게 본다.
+
+- 브랜치는 새 이름이어야 하고 `<type>/<scope-or-feature>` 형식(소문자·숫자·하이픈)을 따른다. 로컬과 설정된 원격에 있는 이름은 쓰지 않는다.
+- WP ID는 현재 폴더, 모든 로컬·원격 추적 브랜치, 앱의 PR 기록과 겹치지 않아야 한다.
+- `package.yaml`에 `base`가 있어야 한다. 새 브랜치를 만들 기준과 PR 대상이 달라지지 않게 하기 위해서다.
+- 검증은 `project.yaml`의 `commands`를 가리키는 `use`와 `manual`만 쓴다. `run`은 거부한다.
+- `allow`에 보호 경로, 절대 경로, `..`을 쓸 수 없다. CT가 하나 이상 있어야 한다.
+- Unreal 프로젝트에는 `editor-guide.yaml`이 필요하다. `before: PR` 단계가 없으면 경고한다.
+- 등록할 때 원격을 다시 조회하고, 미리 본 뒤 초안이나 기준 Commit이 바뀌었으면 멈춘다.
+
+저장소 옆에 `<저장소 이름>-wiki/workflow/workflow-task-authoring.md`가 있으면 Codex가 계획 작성 기준으로 읽는다.
 
 ## 추가 작업과 작업 대화
 

@@ -3,6 +3,9 @@
 // FAKE_CLAUDE_DELAY_MS: 결과까지 기다리는 시간, FAKE_CLAUDE_TICK_MS: 기다리는 동안 출력 간격 (0이면 출력 없음)
 // FAKE_CLAUDE_SLOW_IF / FAKE_CLAUDE_SLOW_MS: 프롬프트에 이 글자가 있으면 이 시간만큼 기다린다
 // FAKE_CLAUDE_ECHO: 최종 응답에 받은 요청의 첫 줄을 넣는다 (요청과 응답의 짝 확인용)
+// FAKE_CLAUDE_LIMIT_FILE: 이 JSON 파일이 있으면 읽고 지운 뒤 한 번만 그대로 흉내 낸다 (공식 SDKRateLimitEvent 형식).
+//   { info: rate_limit_info, error: assistant error, status: api_error_status, text: 결과 문구, ok: 이벤트만 보내고 정상 진행, hang: 결과 없이 멈춤 }
+//   ok가 아니면 src/math.ts만 일부 고치고 오류로 끝난다. FAKE_CLAUDE_BROKEN_FILE이 있으면 재개 결과가 검증에 실패하는 코드가 된다.
 // 프롬프트의 "fake-append <경로> <내용>" 줄: 그 파일 끝에 내용을 덧붙인다 (추가 작업이 누적되는지 확인용)
 const fs = require('node:fs');
 const path = require('node:path');
@@ -17,6 +20,12 @@ if (args[0] === '--version') {
   return;
 }
 if (args[0] === 'auth' && args[1] === 'status') {
+  // broken: 상태를 읽지 못함 (시간 초과·일시 오류)
+  if (authMode === 'broken') {
+    process.stderr.write('status unavailable\n');
+    process.exitCode = 1;
+    return;
+  }
   const loggedIn = authMode !== 'logged-out';
   process.stdout.write(JSON.stringify(loggedIn ? { loggedIn, email: 'fake@example.invalid' } : { loggedIn }) + '\n');
   process.exitCode = loggedIn ? 0 : 1;
@@ -41,6 +50,23 @@ process.stdin.on('end', async () => {
     process.exitCode = 1;
     return;
   }
+  const limitFile = process.env.FAKE_CLAUDE_LIMIT_FILE;
+  if (limitFile && fs.existsSync(limitFile)) {
+    const l = JSON.parse(fs.readFileSync(limitFile, 'utf8'));
+    fs.rmSync(limitFile);
+    // resetIn: 지금부터 초기화까지 초 (실제 이벤트처럼 epoch 초로 보낸다)
+    if (typeof l.resetIn === 'number') l.info.resetsAt = Math.ceil(Date.now() / 1000) + l.resetIn;
+    if (l.info) out({ type: 'rate_limit_event', rate_limit_info: l.info, uuid: 'fake', session_id: sessionId });
+    if (!l.ok) {
+      const partial = 'export function add(a: number, b: number) {\n  return a + b;\n}\n\n// 부분 수정\n';
+      if (!l.noFiles) fs.writeFileSync('src/math.ts', partial, 'utf8');
+      if (l.hang) return void setInterval(() => {}, 1000);
+      if (l.error) out({ type: 'assistant', message: { content: [{ type: 'text', text: l.text ?? "You've hit your limit" }] }, error: l.error });
+      out({ type: 'result', subtype: 'success', is_error: true, api_error_status: l.status ?? null, result: l.text ?? "You've hit your limit", num_turns: 1, total_cost_usd: 0, permission_denials: [] });
+      process.exitCode = 1;
+      return;
+    }
+  }
   // 테스트 저장소(make-test-repo.mjs) 기준 동작. 실제 Claude처럼 허용 경로 밖 편집은 거부(denial)로 보고한다.
   const files = {};
   const denials = [];
@@ -51,8 +77,9 @@ process.stdin.on('end', async () => {
   const revise = prompt.includes('## 수정 요청');
   if (prompt.includes('# 작업 CT-002')) {
     files['docs/README.md'] = '# 테스트 저장소\n\n```ts\nadd(1, 2);\nsub(5, 3);\nshout("hi");\n```\n';
-  } else if (prompt.includes('# 작업 CT-001')) {
+  } else if (prompt.includes('# 작업 CT-001') || prompt.includes('## 작업 재개: CT-001')) {
     ct001();
+    if (process.env.FAKE_CLAUDE_BROKEN_FILE && fs.existsSync(process.env.FAKE_CLAUDE_BROKEN_FILE)) files['src/math.ts'] = files['src/math.ts'].replace('a - b', 'a + b');
   } else if (revise && prompt.includes('추가로 허용') && prompt.includes('docs/README.md')) {
     const cur = fs.existsSync('docs/README.md') ? fs.readFileSync('docs/README.md', 'utf8') : '';
     files['docs/README.md'] = `${cur.trimEnd()}\n\n## math\n`;

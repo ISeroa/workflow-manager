@@ -71,6 +71,7 @@ export async function readSessionLog(file: string): Promise<SessionLog | undefin
             text: typeof r.text === 'string' ? r.text : '',
             attachedCheck: typeof r.attachedCheck === 'string' ? r.attachedCheck : undefined,
             allowPaths: Array.isArray(r.allowPaths) ? r.allowPaths.filter((x: unknown) => typeof x === 'string') : [],
+            auto: r.auto === true || undefined,
           };
         }
       } else if (cur && line.startsWith('# end ')) {

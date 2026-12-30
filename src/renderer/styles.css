@@ -344,3 +344,11 @@ ul.plain { margin: 2px 0 4px; padding-left: 1.3em; }
 .revise-hint { flex: 1 0 100%; font-size: 0.88rem; }
 .changes-note { display: flex; align-items: center; flex-wrap: wrap; gap: 0.3rem 0.7rem; padding: 0.4rem 0.85rem; background: var(--warn-bg); color: var(--warn); border-bottom: 1px solid var(--border); }
 .file .mark { flex: none; font-size: 0.86rem; color: var(--warn); font-weight: 600; }
+.design { display: flex; flex-direction: column; gap: 0.7rem; }
+.design .section { margin: 0; }
+.design select { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--border-strong); border-radius: 6px; padding: 0.35em 0.5em; max-width: 18rem; }
+.design .pre { white-space: pre-wrap; }
+.design-fields { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: flex-end; }
+.design-fields label { display: flex; flex-direction: column; gap: 0.15rem; color: var(--text-2); flex: 0 1 18rem; min-width: 9rem; }
+.design-file { display: block; box-sizing: border-box; width: 100%; margin: 0; max-height: 26rem; overflow: auto; padding: 0.6rem 0.7rem; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-2); font-family: var(--mono); font-size: var(--code-size); white-space: pre-wrap; overflow-wrap: anywhere; }
+textarea.design-file { height: 26rem; resize: vertical; }

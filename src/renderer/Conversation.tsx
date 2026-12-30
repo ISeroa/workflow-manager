@@ -12,11 +12,13 @@ const SESSION_LABEL: Record<ConversationSession['status'], string> = { current: 
 const time = (iso: string) => new Date(iso).toLocaleString(undefined, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
 function Turn({ t, no }: { t: ConversationTurn; no: number }) {
-  const what = t.kind === 'start' ? '최초 실행' : `추가 작업 ${no}`;
+  const what = t.request?.auto ? '한도 초기화 후 자동 재개' : t.kind === 'start' ? '최초 실행' : `추가 작업 ${no}`;
   const status = t.running ? { cls: 'running', text: '◐ 작업 중' } : t.outcome ? OUTCOME[t.outcome] : { cls: 'pending', text: '○ 끝난 기록 없음' };
   return (
     <>
-      {t.kind === 'start' ? (
+      {t.request?.auto ? (
+        <div className="chat-sys" data-testid="chat-auto">— {what} · {time(t.startedAt)} · 같은 세션으로 이어서 실행 —</div>
+      ) : t.kind === 'start' ? (
         <div className="chat-sys">— {what} · {time(t.startedAt)} · 작업 정의대로 실행 —</div>
       ) : (
         <div className="chat-msg user" data-testid="chat-user">
@@ -66,7 +68,7 @@ export function Conversation({ sessions }: { sessions?: ConversationSession[] })
             {(sessions.length > 1 || s.status !== 'current') && (
               <div className="chat-divider">{SESSION_LABEL[s.status]} <span className="mono">{s.sessionId.slice(0, 8)}</span></div>
             )}
-            {s.turns.map((t) => <Turn key={t.id} t={t} no={t.kind === 'followup' ? ++no : 0} />)}
+            {s.turns.map((t) => <Turn key={t.id} t={t} no={t.kind === 'followup' && !t.request?.auto ? ++no : 0} />)}
           </div>
         );
       })}

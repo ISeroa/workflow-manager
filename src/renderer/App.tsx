@@ -38,6 +38,7 @@ import {
 } from '../shared/types';
 import { checkPrTitle } from '../shared/prtitle';
 import { Composer, Conversation } from './Conversation';
+import { DesignPanel } from './Design';
 
 declare global {
   interface Window {
@@ -133,6 +134,7 @@ export function applyFonts(st: Pick<LocalSettings, 'uiFontSize' | 'codeFontSize'
 
 /** CT 상태 배지. 실행 결과가 실패면 검토 필요 대신 실패로 보여 준다. 색만이 아니라 기호·문구를 함께 쓴다. */
 function stateBadge(t: TaskView): { cls: string; text: string } {
+  if (t.state === 'review' && t.session?.resume) return { cls: 'warn', text: '⏸ 한도 초기화 대기' };
   if (t.state === 'review' && (t.session?.lastOutcome === 'error' || t.session?.lastOutcome === 'timeout')) {
     return { cls: 'fail', text: `✕ ${OUTCOME_LABEL[t.session.lastOutcome]} · 검토 필요` };
   }
@@ -401,6 +403,8 @@ export function App() {
   const [changesLoading, setChangesLoading] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [approvals, setApprovals] = useState<Record<string, Approval>>({});
+  // 한도 초기화 후 자동 재개 선택. 저장하지 않고, 한 번 실행하면 다시 꺼진다.
+  const [autoResume, setAutoResume] = useState<Record<string, boolean>>({});
   const [marks, setMarks] = useState<Record<string, Marks>>({});
   const [chat, setChat] = useState<{ key: string; sessions: ConversationSession[] } | null>(null);
   const [chatTick, setChatTick] = useState(0);
@@ -437,6 +441,7 @@ export function App() {
   const [activities, setActivities] = useState<Activity[]>([]);
   // 브랜치 변경 패널: null이면 닫힘, view가 null이면 확인 중
   const [branchPanel, setBranchPanel] = useState<{ view: BranchSwitchView | null } | null>(null);
+  const [designOpen, setDesignOpen] = useState(false);
   const [now, setNow] = useState(Date.now());
   // 선택 복원을 마친 저장소. 복원 전에는 선택을 저장하지 않는다.
   const restoredRoot = useRef<string | null>(null);
@@ -533,6 +538,17 @@ export function App() {
     />
   );
 
+  // 시작 직후 자동 재개처럼 갱신이 겹치면 응답 순서가 바뀔 수 있다. 이미 반영한 것보다 먼저 요청한 상태는 버린다.
+  const snapAsked = useRef(0);
+  const snapApplied = useRef(0);
+  const readSnapshot = useCallback(async () => {
+    const seq = ++snapAsked.current;
+    const r = await window.wf.snapshot();
+    const stale = seq < snapApplied.current;
+    if (r.ok && !stale) snapApplied.current = seq;
+    return { r, stale };
+  }, []);
+
   /**
    * 연결된 PR 상태를 GitHub에서 확인한다. 화면을 막지 않도록 기다리지 않고, 끝나면 목록만 다시 읽는다.
    * 서비스가 중복 호출을 하나로 합친다. 조회 실패는 WP별 기록에 남고 오류 배너로 띄우지 않는다.
@@ -542,16 +558,17 @@ export function App() {
     window.wf
       .checkPrs()
       .then(async () => {
-        const s = await window.wf.snapshot();
-        if (s.ok && s.data) setSnap(s.data);
+        const { r, stale } = await readSnapshot();
+        if (r.ok && r.data && !stale) setSnap(r.data);
       })
       .finally(() => setPrChecking(false));
-  }, []);
+  }, [readSnapshot]);
 
   const refresh = useCallback(async () => {
-    const s = await call(window.wf.snapshot(), setError);
+    const { r, stale } = await readSnapshot();
+    const s = await call(Promise.resolve(r), setError);
     setLoaded(true);
-    if (s === undefined) return;
+    if (s === undefined || stale) return;
     setSnap(s);
     setActivities(s?.activities ?? []);
     if (!s) {
@@ -577,7 +594,7 @@ export function App() {
       if (prev && s.completed.some((c) => c.id === prev.wp)) return { wp: prev.wp, ct: PACKAGE_SCOPE };
       return pickDefault(s);
     });
-  }, [startPrCheck]);
+  }, [startPrCheck, readSnapshot]);
 
   useEffect(() => {
     refresh();
@@ -630,6 +647,9 @@ export function App() {
       }),
     [refresh],
   );
+
+  // 자동 재개 예약이 생기거나 끝나면 (이 창에서 누른 것이 없어도) 상태를 다시 읽는다.
+  useEffect(() => window.wf.onResumeChange(() => void refresh()), [refresh]);
 
   // 다른 창에서 바꾼 테마·글자 설정을 반영한다.
   useEffect(
@@ -1090,6 +1110,21 @@ export function App() {
       await refresh();
     });
 
+  /** 설계 초안을 새 브랜치에 등록하고, 이어서 할 계획 Commit과 첫 CT를 보여 준다. */
+  const registerDesign = (id: string, expected: { rev: number; baseHash: string }) =>
+    act(async () => {
+      const r = await call(window.wf.designRegister(id, expected), setError);
+      await refresh();
+      if (!r) return;
+      setNotice(r.message);
+      setExpanded((x) => new Set(x).add(r.wp));
+      setSel({ wp: r.wp, ct: 'CT-001' });
+      setDesignOpen(false);
+    });
+
+  // 다른 WP·CT나 저장소를 고르면 설계 화면을 닫는다.
+  useEffect(() => setDesignOpen(false), [sel?.wp, sel?.ct, snap?.root]);
+
   /** Push 전에 방식을 확인한다. Rebase로 이력이 바뀌었으면 별도 승인 화면을 띄운다. */
   const push = (wp: string) =>
     act(async () => {
@@ -1224,7 +1259,15 @@ export function App() {
         delete n[selKey];
         return n;
       });
-      await call(window.wf.start(sel.wp, sel.ct), runError);
+      if ((await call(window.wf.start(sel.wp, sel.ct, { autoResume: !!autoResume[viewKey] }), runError)) !== undefined) resetAutoResume();
+      await refresh();
+    });
+
+  const resetAutoResume = () => setAutoResume(({ [viewKey]: _, ...rest }) => rest);
+  const cancelResume = (id: string) =>
+    sel &&
+    act(async () => {
+      await call(window.wf.cancelResume(sel.wp, sel.ct, id), setError);
       await refresh();
     });
 
@@ -1248,7 +1291,10 @@ export function App() {
         delete n[selKey];
         return n;
       });
-      if ((await call(window.wf.restart(sel.wp, sel.ct, sessionId), runError)) !== undefined) setNotice('이전 세션은 보관하고 새 세션으로 다시 실행했어요.');
+      if ((await call(window.wf.restart(sel.wp, sel.ct, sessionId, { autoResume: !!autoResume[viewKey] }), runError)) !== undefined) {
+        resetAutoResume();
+        setNotice('이전 세션은 보관하고 새 세션으로 다시 실행했어요.');
+      }
       await refresh();
     });
 
@@ -1542,9 +1588,10 @@ export function App() {
       </div>
 
       <div className="main">
-        <div className="tree">
+        <div className="tree" onClick={(e) => (e.target as HTMLElement).closest('.ct-row') && setDesignOpen(false)}>
           <div className="tree-head">
             <span className="title">Work Package</span>
+            <button className="primary" onClick={() => setDesignOpen(true)} title="Codex와 새 WP를 설계해요" data-testid="design-open">새 WP</button>
             <button onClick={() => setExpanded(new Set(snap.packages.map((p) => p.id)))} data-testid="expand-all" title="모든 WP 펼치기">전체 펼치기</button>
             <button onClick={() => setExpanded(new Set())} data-testid="collapse-all" title="모든 WP 접기">전체 접기</button>
             <button
@@ -1599,7 +1646,9 @@ export function App() {
         </div>
 
         <div className="detail">
-          {sel && !pkg && snap.completed.some((c) => c.id === sel.wp) ? (
+          {designOpen ? (
+            <DesignPanel key={snap.root} repoState={snap} idle={idle} onRegister={registerDesign} onClose={() => setDesignOpen(false)} />
+          ) : sel && !pkg && snap.completed.some((c) => c.id === sel.wp) ? (
             <CompletedSummary c={snap.completed.find((c) => c.id === sel.wp)!} branch={snap.branch} />
           ) : !pkg || !sel ? (
             <div className="empty">왼쪽에서 Commit Task를 선택하세요.</div>
@@ -1772,6 +1821,25 @@ export function App() {
                   </dl>
                 </div>
               </Section>
+
+              {task.state === 'review' && task.session?.resume && (
+                <div className="section" data-testid="resume-wait">
+                  <div className="body row">
+                    <span className="badge warn">⏸ 한도 초기화 대기</span>
+                    <span>
+                      <strong data-testid="resume-at">{fmtTime(new Date(task.session.resume.resumeAt).toISOString())}</strong>에 같은 Claude 세션으로 이어서 실행해요. 그때까지 파일·브랜치·작업
+                      정의를 바꾸지 마세요. 앱이 닫혀 있으면 다음에 열 때 확인해요.
+                    </span>
+                    <span className="spacer" />
+                    <button onClick={() => cancelResume(task.session!.resume!.id)} disabled={busy} data-testid="resume-cancel">자동 재개 취소</button>
+                  </div>
+                </div>
+              )}
+              {task.state === 'review' && task.session?.resumeNote && (
+                <div className="section" data-testid="resume-note">
+                  <div className="body warn-text">{task.session.resumeNote}</div>
+                </div>
+              )}
 
               {(task.state === 'review' || task.state === 'running' || !!chatSessions?.length) && (
                 <Section
@@ -2018,6 +2086,8 @@ export function App() {
         prTitleOk={checkPrTitle(prTitle, pr?.titleRule).ok}
         onStartPackage={startPackage}
         onPush={push}
+        autoResume={!!autoResume[viewKey]}
+        onAutoResume={(v) => setAutoResume((prev) => ({ ...prev, [viewKey]: v }))}
         onRun={run}
         onRestart={restart}
         onCommit={commit}
@@ -2646,6 +2716,7 @@ function VerifyPanel(p: {
     >
       <div className="body">
         {!p.view && <div className="faint">불러오는 중…</div>}
+        {p.view?.note && !p.verifying && <p className="warn-text" style={{ marginTop: 0 }} data-testid="verify-note">{p.view.note}</p>}
         {p.view && runItems.length === 0 && manualItems.length === 0 && <div className="faint">정의된 검증이 없어요.</div>}
         {runItems.map((item, i) => {
           const liveResult = liveActive ? p.live!.results[i] : undefined;
@@ -2807,7 +2878,7 @@ function PrPanel(p: {
 export function LogLine({ e }: { e: RunEvent }) {
   switch (e.type) {
     case 'started':
-      return <div className="line faint">{e.resume ? '— 같은 세션으로 추가 작업 —' : `— 새 세션 ${e.sessionId.slice(0, 8)} —`}</div>;
+      return <div className="line faint">{e.auto ? '— 한도 초기화 후 같은 세션으로 자동 재개 —' : e.resume ? '— 같은 세션으로 추가 작업 —' : `— 새 세션 ${e.sessionId.slice(0, 8)} —`}</div>;
     case 'init':
       return e.model ? <div className="line faint">모델 {e.model}</div> : null;
     case 'tool':
@@ -2864,6 +2935,8 @@ function NextBar(p: {
   prTitleOk: boolean;
   onStartPackage: (wp: string) => void;
   onPush: (wp: string) => void;
+  autoResume: boolean;
+  onAutoResume: (v: boolean) => void;
   onRun: () => void;
   onRestart: (sessionId: string) => void;
   onCommit: () => void;
@@ -2873,6 +2946,12 @@ function NextBar(p: {
   const rv = snap.remote;
   let text = '';
   let button: React.ReactNode = null;
+  const autoOption = (
+    <label className="check" title="사용량 한도에 걸리면 초기화된 뒤 같은 Claude 세션으로 이어서 실행해요. 이번 실행에만 적용돼요.">
+      <input type="checkbox" checked={p.autoResume} onChange={(e) => p.onAutoResume(e.target.checked)} disabled={!p.idle} data-testid="auto-resume" />
+      한도 초기화 후 자동 재개
+    </label>
+  );
 
   if (snap.gitOp) {
     text =
@@ -2941,15 +3020,20 @@ function NextBar(p: {
       button = <button className="primary" onClick={() => p.onPush(pkg.id)} disabled={!p.idle} data-testid="push-next">Push</button>;
     } else text = `${task.id}를 Claude에게 맡길 준비가 됐어요.`;
     button ??= (
-      <button className="primary" onClick={p.onRun} disabled={!p.idle || !snap.clean} data-testid="run">
-        Claude 실행
-      </button>
+      <>
+        {autoOption}
+        <button className="primary" onClick={p.onRun} disabled={!p.idle || !snap.clean} data-testid="run">
+          Claude 실행
+        </button>
+      </>
     );
   } else if (task.state === 'review') {
     const c = p.changes;
     const s = task.session;
     const retry = s?.retry;
-    if (retry && !retry.blockers.length) {
+    if (s?.resume) text = '사용량 한도에 걸려 초기화를 기다리고 있어요. 직접 이어가려면 [추가 작업]을 보내거나 예약을 취소하세요.';
+    else if (s?.resumeNote) text = '자동으로 이어가지 않아요. 위 안내를 확인하고 변경을 검토하거나 추가 작업을 지시하세요.';
+    else if (retry && !retry.blockers.length) {
       // 실패한 기록만 남고 변경이 없는 경우(인증 실패 등): 추가 작업(resume)으로는 복구되지 않을 수 있어 새 세션 재실행을 안내한다.
       const how = s!.lastOutcome ? `${OUTCOME_LABEL[s!.lastOutcome]} 상태로 끝났어요` : '끝나지 못했어요';
       text = `Claude 실행이 ${how}. 로그인 문제였다면 환경 점검에서 로그인한 뒤 [새 세션으로 다시 실행]하세요. 이전 세션과 로그는 보관돼요.`;
@@ -2961,6 +3045,7 @@ function NextBar(p: {
     else text = '변경과 검증 결과를 검토한 뒤 Commit을 승인하세요.';
     button = (
       <>
+        {retry && !retry.blockers.length && autoOption}
         {retry && (
           <button
             className={retry.blockers.length ? undefined : 'primary'}

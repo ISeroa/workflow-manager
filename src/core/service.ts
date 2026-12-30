@@ -13,6 +13,8 @@ import {
   type ChangedFile,
   type ChangesView,
   type ConversationSession,
+  type DesignCheck,
+  type DesignDraft,
   type CompletedWp,
   type GuideCheckResult,
   type GuideStepView,
@@ -29,7 +31,9 @@ import {
   type ReviseRequest,
   type RunEvent,
   type RunEventMessage,
+  type RunOptions,
   type RunRequest,
+  type RunStopReason,
   type Snapshot,
   type StackStartPlan,
   type StackView,
@@ -40,16 +44,18 @@ import {
 } from '../shared/types.js';
 import { ClaudeRun, claudeAuthStatus, resolveClaudeExe } from './claude.js';
 import { readSessionLog } from './conversation.js';
+import { DesignManager } from './design.js';
+import { checkDraftFiles, packageFields, writeDraftFiles, type DraftRecord } from './drafts.js';
 import { findPr, gh, githubRepoFromUrl, listPrsForHead, resolveGh, viewPr, type PrDetail } from './gh.js';
 import { pickLinked, toPrView, withDetail } from './prlink.js';
 import { currentBranch, git, gitOk, headHash, refExists, status, type StatusEntry } from './git.js';
 import { ALWAYS_PROTECTED, hasBinaryExtension, looksBinary, makeClassifier, normalizePath } from './guard.js';
 import { repoKey } from './personal.js';
-import { buildRevisePrompt, buildTaskPrompt, SYSTEM_RULES } from './prompt.js';
+import { buildResumePrompt, buildRevisePrompt, buildTaskPrompt, SYSTEM_RULES } from './prompt.js';
 import { baseTrailerDone, deriveDone, resolveBaseRef, trailerCommits, TRAILER_PACKAGE, TRAILER_TASK, type DoneInfo } from './status.js';
 import { checkPrTitle, suggestPrTitle } from '../shared/prtitle.js';
 import { anchorMergedInto, backupBranchName, resolveParentRef } from './stack.js';
-import { LocalStore, type ParentPrRecord, type PrLinkRecord, type SessionRecord, type StackRecord } from './store.js';
+import { LocalStore, type ParentPrRecord, type PrLinkRecord, type ResumeWait, type SessionRecord, type StackRecord } from './store.js';
 import { commitsIn, gitOpState, isAncestor, patchEquivalent, pushWithLease, revParse, runRebase } from './rebase.js';
 import { detectUnreal } from './unreal.js';
 import { treeFingerprint, treeState, VerifyRun, type TreeState } from './verify.js';
@@ -57,10 +63,35 @@ import { loadWorkflow, type GuideStep, type PackageDef, type TaskDef, type Verif
 
 /** 사용자에게 그대로 보여줄 수 있는 오류 */
 export class UserError extends Error {}
+/** 잠시 뒤 다시 하면 될 수 있는 오류. 자동 재개는 예약을 끝내지 않고 미룬다. */
+class RetryableError extends UserError {}
 
 const MAX_DIFF_CHARS = 200_000;
 const PROJECT_FILE = '.workflow/project.yaml';
 const FAILURE_LOG_LINES = 80;
+/** 초기화 시각 직후에는 아직 거절될 수 있어 조금 더 기다린다. */
+const resumeMarginMs = () => Number(process.env.WF_RESUME_MARGIN_MS ?? 15_000);
+/** 이보다 먼 초기화 시각은 잘못된 값으로 본다 (가장 긴 한도도 주 단위다). */
+const RESUME_MAX_WAIT_MS = 60 * 86_400_000;
+/** 절전이나 시계 변경 뒤에도 늦지 않게 예약을 다시 확인하는 최대 간격 */
+const RESUME_POLL_MS = 30_000;
+/** 일시적인 확인 실패나 PC 시계 차이로 다시 시도할 간격. 다 쓰면 예약을 끝낸다. */
+const RESUME_RETRY_STEPS = [1, 2, 5, 10, 15];
+const resumeRetryMs = (n: number) => RESUME_RETRY_STEPS[n] * Number(process.env.WF_RESUME_RETRY_MS ?? 60_000);
+/** 방금 지난 초기화 시각으로 볼 범위. 이보다 오래됐으면 잘못된 값으로 본다. */
+const RESUME_PAST_MS = 60 * 60_000;
+
+/** 자동 재개를 선택했지만 예약하지 않은 이유. 성공과 사용자 중단은 따로 알리지 않는다. */
+const NO_RESUME_REASON: Partial<Record<RunStopReason, string>> = {
+  'limit-no-reset': '사용량 한도에 걸렸지만 초기화 시각을 받지 못했어요',
+  credits: '사용량 한도에 걸렸고 이어가려면 크레딧이 필요해요',
+  auth: 'Claude 로그인 문제로 멈췄어요. [환경 점검]에서 로그인을 확인하세요',
+  session: 'Claude가 이어갈 세션을 찾지 못했어요',
+  'max-turns': '최대 턴 수를 넘겨 멈췄어요',
+  timeout: '제한 시간을 넘겨 멈췄어요',
+  error: '한도가 아닌 오류로 멈췄어요',
+};
+const MANUAL_NEXT = '수정한 파일과 로그는 그대로 있어요. 변경을 검토한 뒤 [추가 작업]이나 [새 세션으로 다시 실행]으로 이어가세요.';
 
 /** 선행 PR이 실제 MERGED이고 기록된 선행 브랜치·최종 대상과 맞게 확인된 상태인지 (마지막 확인 값 기준) */
 const parentPrConfirmed = (rec: StackRecord) =>
@@ -107,14 +138,24 @@ export class WorkflowService extends EventEmitter {
   private root?: string;
   private wf?: Workflow;
   private active?: { wp: string; ct: string; sessionId: string; run: ClaudeRun };
+  /** 자동 재개 예약을 다시 확인할 타이머 */
+  private resumeTimer?: NodeJS.Timeout;
+  private resuming = false;
+  private disposed = false;
+  /** 다른 앱 프로세스가 먼저 실행한 예약. 저장된 상태를 덮어쓰지 않고 이 창에서만 끝난 것으로 본다. */
+  private takenWaits = new Set<string>();
   /** 마지막 실행의 로그가 파일에 모두 쓰일 때까지 (작업 대화가 마지막 응답을 빠뜨리지 않게) */
   private logClosed: Promise<void> = Promise.resolve();
   private verifying?: { wp: string; scope: string; run: VerifyRun };
   private claudeExe?: string;
   private claudeError?: string;
 
+  /** 앱 안의 WP 설계 (Codex 대화와 초안). 저장소에 쓰는 일은 registerDraft만 한다. */
+  readonly design: DesignManager;
+
   constructor(readonly store: LocalStore) {
     super();
+    this.design = new DesignManager(store.dir);
   }
 
   get repoRoot(): string | undefined {
@@ -183,6 +224,8 @@ export class WorkflowService extends EventEmitter {
   /** Git 변경 작업을 실행 상태에 올리고, 다른 Git 변경 작업과 겹치지 않게 한다. */
   private async gitTask<T>(kind: ActivityKind, label: string, info: { wp?: string; target?: string; detail?: string }, fn: () => Promise<T>): Promise<T> {
     if (this.gitBusy) throw new UserError(`다른 Git 작업(${this.gitBusy})이 진행 중이에요. 끝난 뒤 다시 시도하세요.`);
+    // 앞선 검사를 하는 사이에 자동 재개나 검증이 시작됐으면 작업 트리·HEAD를 바꾸지 않는다.
+    if (kind === 'commit' || kind === 'switch' || kind === 'rebase') this.requireIdle();
     this.gitBusy = label;
     const id = this.beginActivity({ kind, label, ...info, cancellable: false });
     try {
@@ -227,11 +270,16 @@ export class WorkflowService extends EventEmitter {
     if (/ENOENT/.test(r.stderr)) throw new UserError('Git이 설치되어 있지 않아요. 환경 점검에서 Git을 설치하세요.');
     if (r.code !== 0) throw new UserError(`Git 저장소가 아니에요: ${dir}`);
     const next = path.resolve(r.stdout.trim());
+    // 확인하는 사이에 자동 재개 등이 시작됐으면 저장소를 바꾸지 않는다.
+    this.requireIdle();
     // 다른 저장소의 로그가 섞이지 않게 저장소가 바뀌면 로그 버퍼를 비운다.
     if (next !== this.root) this.runLogs.clear();
     this.root = next;
     this.store.lastRepo = this.root;
-    return this.snapshot();
+    const snap = await this.snapshot();
+    // 앱을 닫아 둔 사이 시각이 지난 예약도 여기서 이어간다.
+    this.armResume();
+    return snap;
   }
 
   private requireRoot(): string {
@@ -350,6 +398,8 @@ export class WorkflowService extends EventEmitter {
                 // 실패(또는 끝나지 못한) 실행 기록만 새 세션 재실행 대상. 실행 중이면 해당 없음.
                 retry: state === 'review' && rec.lastOutcome !== 'success' ? { blockers: this.retryBlockers(rec, branch, head, entries.map((e) => e.path)) } : undefined,
                 archived: this.store.archivedSessions(root, pkg.id, t.id).length || undefined,
+                resume: rec.wait && !this.takenWaits.has(rec.wait.id) ? { id: rec.wait.id, resetsAt: rec.wait.resetsAt, resumeAt: rec.wait.resumeAt } : undefined,
+                resumeNote: rec.wait && this.takenWaits.has(rec.wait.id) ? '다른 앱 창에서 이 예약을 이미 실행했어요. 그 창에서 결과를 확인하세요.' : rec.resumeNote,
               }
             : undefined,
         };
@@ -478,6 +528,238 @@ export class WorkflowService extends EventEmitter {
       }
       return { message };
     });
+  }
+
+  // ───────────────────────── WP 설계 초안 → 새 브랜치 등록 ─────────────────────────
+
+  /** 이미 쓰고 있는 WP ID와 그 위치. 병합 전인 다른 브랜치의 계획과 앱에 남은 기록까지 본다. */
+  private async usedWpIds(root: string): Promise<Map<string, string>> {
+    const used = new Map<string, string>();
+    const add = (name: string, where: string) => {
+      const id = /^WP-[A-Z0-9]{4}/.exec(name.toUpperCase())?.[0];
+      if (id && !used.has(id)) used.set(id, where);
+    };
+    for (const id of Object.keys(this.store.prLinks(root))) add(id, '앱의 PR 기록');
+    const changes = path.join(root, '.workflow', 'changes');
+    if (fs.existsSync(changes)) for (const n of fs.readdirSync(changes)) add(n, '현재 작업 폴더');
+    const refs = await git(root, ['for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/heads', 'refs/remotes']);
+    const byHash = new Map(refs.stdout.split(/\r?\n/).filter(Boolean).map((l) => [l.slice(0, l.indexOf(' ')), l.slice(l.indexOf(' ') + 1)]));
+    const queue = [...byHash];
+    const worker = async () => {
+      for (let x = queue.shift(); x; x = queue.shift()) {
+        const [hash, ref] = x;
+        const r = await git(root, ['ls-tree', '-z', '--name-only', hash, '.workflow/changes/']);
+        for (const p of r.stdout.split('\0').filter(Boolean)) add(path.posix.basename(p), `${ref} 브랜치`);
+      }
+    };
+    await Promise.all(Array.from({ length: 6 }, worker));
+    return used;
+  }
+
+  /** 로컬·원격 브랜치 이름. Windows는 대소문자만 다른 ref를 구분하지 못하므로 소문자로 비교한다. */
+  private async branchNames(root: string, remote: string): Promise<Map<string, string>> {
+    const r = await git(root, ['for-each-ref', '--format=%(refname)', 'refs/heads', `refs/remotes/${remote}`]);
+    const names = new Map<string, string>();
+    for (const ref of r.stdout.split(/\r?\n/).filter(Boolean)) {
+      const local = ref.startsWith('refs/heads/');
+      const name = ref.slice(local ? 'refs/heads/'.length : `refs/remotes/${remote}/`.length);
+      if (name !== 'HEAD' && !(names.get(name.toLowerCase()) === '로컬')) names.set(name.toLowerCase(), local ? '로컬' : `원격 ${remote}`);
+    }
+    return names;
+  }
+
+  async designCreate(): Promise<DesignDraft> {
+    const root = this.requireRoot();
+    const wf = this.reload();
+    if (wf.errors.length) throw new UserError(`.workflow 파일 오류를 먼저 고치세요. ${wf.errors[0]}`);
+    return this.design.create(root, wf, new Set((await this.usedWpIds(root)).keys()));
+  }
+
+  designSend(id: string, text: string): DesignDraft {
+    const root = this.requireRoot();
+    return this.design.send(root, id, text, !!detectUnreal(root).uproject, async () => {
+      const b = await this.designBase(root, this.design.store.get(root, id));
+      if (!b.ref || !b.hash) throw new UserError(`기준 브랜치 ${b.base}를 찾지 못해 요청을 보내지 않았어요.`);
+      return { ref: b.ref, hash: b.hash, here: (await headHash(root)) === b.hash && !(await status(root)).length };
+    });
+  }
+
+  /** 초안의 새 브랜치를 만들 기준. 설계 요청과 등록 전 검사가 같은 기준을 쓴다. */
+  private async designBase(root: string, d: DraftRecord): Promise<{ base: string; baseRef?: string; ref?: string; hash?: string; retry: boolean }> {
+    const f = packageFields(d.files);
+    const base = f.base || d.base;
+    const retry = !!f.branch && (await this.ownAttempt(root, d, f.branch, base));
+    const baseRef = await resolveBaseRef(root, this.reload().project.remote, base);
+    if (!baseRef) return { base, retry };
+    return { base, baseRef, ref: shortRef(baseRef), hash: retry ? d.attempt!.baseHash : ((await revParse(root, baseRef)) ?? undefined), retry };
+  }
+
+  /** 지난 등록 시도에서 만든 브랜치가 그때 그대로(기준 Commit, 다른 Commit 없음)인지 */
+  private async ownAttempt(root: string, d: DraftRecord, branch: string, base: string): Promise<boolean> {
+    const a = d.attempt;
+    return !!a?.created && a.branch === branch && a.base === base && (await revParse(root, `refs/heads/${branch}`)) === a.baseHash;
+  }
+
+  /** 등록할 수 있는지 검사한다. 저장소에는 아무것도 쓰지 않는다. */
+  async designCheck(id: string): Promise<DesignCheck> {
+    const root = this.requireRoot();
+    const wf = this.reload();
+    const { remote } = wf.project;
+    const d = this.design.store.get(root, id);
+    const f = packageFields(d.files);
+    const { base, baseRef, ref, hash, retry } = await this.designBase(root, d);
+    const names = await this.branchNames(root, remote);
+    const refs = await git(root, ['for-each-ref', '--format=%(refname)', 'refs/heads', `refs/remotes/${remote}`]);
+    const bases = [...new Set(refs.stdout.split(/\r?\n/).filter(Boolean).map((r) => r.replace(/^refs\/heads\//, '').replace(`refs/remotes/${remote}/`, '')))]
+      .filter((n) => n !== 'HEAD' && !n.startsWith('wf-backup/'))
+      .sort((a, b) => Number(b === wf.project.base) - Number(a === wf.project.base) || a.localeCompare(b));
+    const out: DesignCheck = { rev: d.rev, base, bases, errors: [], warnings: [], blockers: [] };
+
+    if (!baseRef || !hash) {
+      out.errors.push(`기준 브랜치 ${base}를 찾지 못했어요.`);
+      return out;
+    }
+    out.baseRef = ref;
+    out.baseHash = hash;
+    out.retry = retry || undefined;
+    if (base !== wf.project.base) out.warnings.push(`프로젝트의 기본 브랜치(${wf.project.base})가 아닌 ${base}에서 시작해요. 이 WP의 PR도 ${base}로 만들어요.`);
+
+    const seen = d.knownBase;
+    if (seen && seen.hash !== hash) out.warnings.push(`Codex는 ${seen.ref} (${seen.hash.slice(0, 7)})를 보고 설계했는데 지금 기준은 ${ref} (${hash.slice(0, 7)})예요. 관련 코드가 바뀌었을 수 있으니 Codex에 다시 확인을 요청하세요.`);
+
+    const r = await checkDraftFiles(root, hash, d.files, !!detectUnreal(root).uproject);
+    out.errors.push(...r.errors);
+    out.warnings.push(...r.warnings);
+    if (f.wp) {
+      const where = (await this.usedWpIds(root)).get(f.wp.toUpperCase());
+      if (where) out.errors.push(`${f.wp}는 이미 쓰고 있는 WP ID예요 (${where}). 다른 ID를 쓰세요.`);
+      else if ((await baseTrailerDone(root, baseRef, f.wp)).size) out.errors.push(`${f.wp}로 완료한 Commit이 ${out.baseRef}에 있어요. 다른 ID를 쓰세요.`);
+    }
+    if (f.branch) {
+      const taken = names.get(f.branch.toLowerCase());
+      if (taken && !(retry && taken === '로컬')) out.errors.push(`${taken}에 ${f.branch} 브랜치가 이미 있어요. 기존 브랜치는 다시 쓰지 않으니 다른 이름을 고르세요.`);
+    }
+
+    const b = this.busy();
+    if (b) out.blockers.push(b);
+    if (this.design.isRunning(id)) out.blockers.push('Codex가 응답하는 중이에요.');
+    const op = await gitOpState(root);
+    if (op.kind) out.blockers.push(op.guide ?? `진행 중인 Git ${op.kind} 작업이 있어요. 먼저 마무리하세요.`);
+    const dirty = await status(root);
+    if (dirty.length) {
+      out.blockers.push(`미커밋 변경 ${dirty.length}개가 있어요 (${dirty.slice(0, 3).map((e) => e.path).join(', ')}${dirty.length > 3 ? ' 등' : ''}). 앱은 변경을 stash하거나 지우지 않아요. Commit하거나 직접 정리한 뒤 등록하세요.`);
+    }
+    return out;
+  }
+
+  /**
+   * 확인한 기준 Commit에서 새 브랜치를 만들어 전환하고, 그 뒤에만 WP 폴더를 기록한다.
+   * 파일은 .git 안의 임시 폴더에 모두 쓴 뒤 한 번에 옮기므로 반쪽 패키지가 목록에 나타나지 않는다. 계획 Commit은 하지 않는다.
+   */
+  async designRegister(id: string, expected: { rev: number; baseHash: string }): Promise<{ wp: string; message: string }> {
+    const root = this.requireRoot();
+    this.requireIdle();
+    await this.requireNoGitOp(root);
+    return this.gitTask('switch', '새 브랜치에 WP 등록 중', {}, async () => {
+      const { remote } = this.reload().project;
+      const branch0 = await currentBranch(root);
+      const head0 = await headHash(root);
+      if ((await git(root, ['remote', 'get-url', remote])).code === 0) {
+        const f = await git(root, ['fetch', remote, '--prune'], { GIT_TERMINAL_PROMPT: '0' });
+        if (f.code !== 0) throw new UserError(`원격(${remote})의 브랜치를 확인하지 못해 등록하지 않았어요. 초안은 그대로 있어요. ${f.stderr.trim().split('\n').pop()}`);
+      }
+      const d = this.design.store.get(root, id);
+      if (d.rev !== expected.rev) throw new UserError('미리 본 뒤 초안이 바뀌었어요. 다시 확인한 뒤 등록하세요.');
+      const check = await this.designCheck(id);
+      // busy()에는 지금 실행 중인 이 등록 작업이 잡히므로 뺀다.
+      const problems = [...check.errors, ...check.blockers.filter((x) => x !== this.busy())];
+      if (problems.length) throw new UserError(problems.join('\n'));
+      if (!check.baseHash || check.baseHash !== expected.baseHash) throw new UserError(`확인한 이후 기준 브랜치 ${check.baseRef}가 갱신됐어요. 새 기준을 확인한 뒤 다시 등록하세요.`);
+      const baseHash = check.baseHash;
+      const { wp, branch } = packageFields(d.files);
+
+      // 원격 추적 설정에 없는 브랜치까지 이름이 겹치는지 원격에 직접 확인한다.
+      if ((await git(root, ['remote', 'get-url', remote])).code === 0) {
+        const r = await git(root, ['ls-remote', '--heads', remote], { GIT_TERMINAL_PROMPT: '0' });
+        if (r.code !== 0) throw new UserError(`원격(${remote})의 브랜치를 확인하지 못해 등록하지 않았어요. 초안은 그대로 있어요.`);
+        if (r.stdout.toLowerCase().split(/\r?\n/).some((l) => l.endsWith(`\trefs/heads/${branch.toLowerCase()}`))) {
+          throw new UserError(`원격 ${remote}에 ${branch} 브랜치가 이미 있어요. 다른 이름을 고르세요.`);
+        }
+      }
+      const same = (await currentBranch(root)) === branch0 && (await headHash(root)) === head0 && !(await status(root)).length;
+      if (!same || (await gitOpState(root)).kind) throw new UserError('확인하는 사이 저장소 상태가 바뀌어 등록하지 않았어요. 다시 확인하세요.');
+
+      let created = !!check.retry;
+      try {
+        if (check.retry) {
+          if (branch0 !== branch) await gitOk(root, ['switch', '--no-guess', branch]);
+        } else {
+          // 기준 브랜치를 upstream으로 잡지 않는다. 그냥 git push 하면 기준 브랜치로 올라가는 사고를 막는다.
+          const sw = await git(root, ['switch', '--no-track', '-c', branch, baseHash]);
+          created = (await revParse(root, `refs/heads/${branch}`)) === baseHash;
+          if (sw.code !== 0) throw new Error(`브랜치를 만들지 못했어요: ${(sw.stderr || sw.stdout).trim()}`);
+        }
+        await this.writePackage(root, wp, branch, baseHash, d.files);
+      } catch (e) {
+        const error = (e as Error).message;
+        this.design.store.save({ ...this.design.store.get(root, id), attempt: { branch, base: check.base, baseHash, created, error, at: new Date().toISOString() } });
+        this.design.emit('change', id);
+        const now = await currentBranch(root).catch(() => '?');
+        throw new UserError(
+          `WP를 등록하지 못했어요. ${error}\n초안은 그대로 있어요. ${created ? `${branch} 브랜치는 만들어졌고 WP 파일은 기록하지 않았어요. 문제를 해결한 뒤 다시 등록하면 이 브랜치에 이어서 기록해요.` : '브랜치는 만들어지지 않았어요.'} 현재 브랜치: ${now}`,
+        );
+      }
+      // 같은 WP ID의 예전 Stacked 기록이 남아 있으면 지운다 (이번에는 기준 브랜치에서 시작).
+      if (this.store.getStack(root, wp)) this.store.setStack(root, wp, undefined);
+      this.design.store.save({ ...this.design.store.get(root, id), attempt: undefined, registered: { wp, branch, at: new Date().toISOString() } });
+      this.design.emit('change', id);
+      return { wp, message: `${check.baseRef}(${baseHash.slice(0, 7)})에서 ${branch} 브랜치를 만들고 ${wp}를 등록했어요. 계획을 Commit하면 첫 CT를 실행할 수 있어요.` };
+    });
+  }
+
+  /** 전환이 끝난 새 브랜치에 WP 폴더를 기록한다. 실패하면 목록에 보일 폴더를 남기지 않는다. */
+  private async writePackage(root: string, wp: string, branch: string, baseHash: string, files: Record<string, string>) {
+    const check = async (own: string[] = []) => {
+      if ((await currentBranch(root)) !== branch || (await headHash(root)) !== baseHash) throw new Error(`${branch} 브랜치로 전환된 상태가 아니에요.`);
+      const left = (await status(root)).filter((e) => !own.some((n) => normalizePath(e.path).startsWith(`.workflow/${n}/`)));
+      if (left.length) throw new Error(`전환 뒤 예상하지 못한 변경이 있어요: ${left.slice(0, 3).map((e) => e.path).join(', ')}`);
+    };
+    await check();
+    const rel = `.workflow/changes/${wp}`;
+    const target = path.join(root, '.workflow', 'changes', wp);
+    const known = new Set(this.reload().errors); // 이 WP와 관계없이 원래 있던 오류
+    if ((await git(root, ['check-ignore', '-q', '--no-index', `${rel}/package.yaml`])).code === 0) throw new Error(`${rel}가 .gitignore에 들어 있어 계획을 Commit할 수 없어요.`);
+    const gitDir = (await gitOk(root, ['rev-parse', '--absolute-git-dir'])).trim();
+    const tmp = path.join(gitDir, 'wf-drafts', crypto.randomUUID());
+    const near = path.join(root, '.workflow', `.wf-draft-${crypto.randomUUID()}`);
+    try {
+      writeDraftFiles(tmp, files);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      // 폴더가 저장소 밖을 가리키는 링크면 쓰지 않는다.
+      const real = path.relative(fs.realpathSync.native(root), fs.realpathSync.native(path.dirname(target)));
+      if (real.toLowerCase() !== path.join('.workflow', 'changes')) throw new Error('.workflow/changes가 저장소 밖을 가리켜 기록하지 않았어요.');
+      await check();
+      if (fs.existsSync(target)) throw new Error(`${rel} 폴더가 이미 있어요.`);
+      try {
+        fs.renameSync(tmp, target);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EXDEV') throw e;
+        // 다른 드라이브에 만든 worktree: .git과 볼륨이 달라 바로 옮길 수 없다. WP 목록이 읽지 않는 같은 볼륨의 임시 폴더에 다시 쓰고 옮긴다.
+        writeDraftFiles(near, files);
+        await check([path.basename(near)]);
+        fs.renameSync(near, target);
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+      fs.rmSync(near, { recursive: true, force: true });
+    }
+    const pkg = this.reload().packages.find((p) => p.id === wp);
+    const errors = this.wf!.errors.filter((e) => !known.has(e));
+    if (pkg?.branch !== branch || errors.length) {
+      fs.rmSync(target, { recursive: true, force: true }); // 방금 이 함수가 만든 폴더
+      this.reload();
+      throw new Error(`기록한 WP를 다시 읽지 못해 되돌렸어요. ${errors[0] ?? ''}`);
+    }
   }
 
   // ───────────────────────── 브랜치 변경 ─────────────────────────
@@ -776,11 +1058,13 @@ export class WorkflowService extends EventEmitter {
   }
 
   /** 실행 직전 `claude auth status` 확인. 미로그인이면 세션 기록을 만들기 전에 막는다. */
-  private async requireClaudeLogin() {
+  private async requireClaudeLogin(resume = false) {
     if (!this.claudeExe) throw new UserError(this.claudeError ?? 'Claude Code를 찾지 못했어요. 환경 점검을 확인하세요.');
     const a = await claudeAuthStatus(this.claudeExe);
     if (!a.loggedIn) {
-      throw new UserError(`${CLAUDE_LOGIN_REQUIRED} 실행 기록도 남기지 않았어요. [환경 점검]에서 Claude 로그인한 뒤 다시 실행하세요.${a.error ? ` (${a.error.split('\n')[0]})` : ''}`);
+      // 자동 재개는 로그인 상태를 읽지 못한 것(시간 초과 등)과 로그아웃을 구분한다.
+      if (resume && a.error) throw new RetryableError(`Claude 로그인 상태를 확인하지 못했어요 (${a.error.split('\n')[0]}).`);
+      throw new UserError(`${CLAUDE_LOGIN_REQUIRED} ${resume ? '[환경 점검]에서 Claude 로그인하세요.' : '실행 기록도 남기지 않았어요. [환경 점검]에서 Claude 로그인한 뒤 다시 실행하세요.'}${a.error ? ` (${a.error.split('\n')[0]})` : ''}`);
     }
   }
 
@@ -795,8 +1079,11 @@ export class WorkflowService extends EventEmitter {
     return b;
   }
 
-  /** 실행(start·restart) 공통 검사. 통과하면 화면과 같은 최신 상태를 돌려준다. */
-  private async runPreflight(root: string, wp: string, ct: string) {
+  /**
+   * 실행(start·restart·자동 재개) 공통 검사. 통과하면 화면과 같은 최신 상태를 돌려준다.
+   * resume: Claude가 남긴 부분 수정을 이어가므로 깨끗한 작업 트리와 다음 작업용 원격 조건은 요구하지 않는다 (작업 트리는 예약과 비교한다).
+   */
+  private async runPreflight(root: string, wp: string, ct: string, resume = false) {
     await this.requireNoGitOp(root);
     const snap = await this.snapshot();
     const { pkg, task } = this.find(wp, ct);
@@ -811,6 +1098,7 @@ export class WorkflowService extends EventEmitter {
     const firstUndone = pv.tasks.find((t) => t.state !== 'done');
     if (firstUndone && firstUndone.id !== ct) throw new UserError(`앞선 작업 ${firstUndone.id}를 먼저 완료하세요.`);
     if (snap.branch !== pkg.branch) throw new UserError(`현재 브랜치(${snap.branch})가 이 작업의 브랜치(${pkg.branch})와 달라요.`);
+    if (resume) return { snap, pkg, task };
     if (!snap.clean) throw new UserError(`커밋하지 않은 변경이 있어 실행할 수 없어요: ${snap.dirtyFiles.slice(0, 5).join(', ')}`);
     const rv = snap.remote;
     if (rv?.rewriteNeeded) throw new UserError('Rebase로 이력이 바뀌어 원격 브랜치와 달라요. [이력 덮어쓰기 Push]를 하거나 확인한 뒤 실행하세요.');
@@ -822,7 +1110,7 @@ export class WorkflowService extends EventEmitter {
   }
 
   /** CT 실행. 새 Claude 세션을 만든다. 로그인 확인을 통과한 뒤에만 세션 기록을 남긴다. */
-  async start(wp: string, ct: string): Promise<void> {
+  async start(wp: string, ct: string, opts: RunOptions = {}): Promise<void> {
     const root = this.requireRoot();
     await this.prepareRun(async () => {
       const { snap, pkg, task } = await this.runPreflight(root, wp, ct);
@@ -831,17 +1119,21 @@ export class WorkflowService extends EventEmitter {
         throw new UserError(`${ct}에 이전 실행 기록이 있어요. [추가 작업]으로 이어가거나, 실패한 실행이면 [새 세션으로 다시 실행]을 쓰세요.`);
       }
       await this.requireClaudeLogin();
-      const sessionId = crypto.randomUUID();
-      this.store.setSession(root, wp, ct, { sessionId, branch: snap.branch, startHead: snap.head, runs: 0, extraAllow: [] });
-      this.launch(root, pkg, task, sessionId, false, buildTaskPrompt(pkg, task));
+      this.launchNew(root, snap, pkg, task, opts);
     });
+  }
+
+  private launchNew(root: string, snap: Snapshot, pkg: PackageDef, task: TaskDef, opts: RunOptions) {
+    const sessionId = crypto.randomUUID();
+    this.store.setSession(root, pkg.id, task.id, { sessionId, branch: snap.branch, startHead: snap.head, runs: 0, extraAllow: [], autoResume: opts.autoResume === true || undefined });
+    this.launch(root, pkg, task, sessionId, false, buildTaskPrompt(pkg, task));
   }
 
   /**
    * 실패한 세션 기록을 보관(archivedSessions)하고 새 세션으로 다시 실행한다. 이전 세션 기록과 로그 파일은 지우지 않는다.
    * 조건: 마지막 실행이 성공이 아님, CT 미완료, 작업 트리 깨끗함, 실행할 때의 브랜치·HEAD 그대로, Claude 로그인.
    */
-  async restart(wp: string, ct: string, expectedSessionId: string): Promise<void> {
+  async restart(wp: string, ct: string, expectedSessionId: string, opts: RunOptions = {}): Promise<void> {
     const root = this.requireRoot();
     await this.prepareRun(async () => {
       const rec = this.store.getSession(root, wp, ct);
@@ -854,11 +1146,183 @@ export class WorkflowService extends EventEmitter {
       // 미완료(done 아님)·앞선 CT 완료·Rebase/Merge/에디터 안내 등은 처음 실행과 같은 조건으로 검사한다.
       const { snap, pkg, task } = await this.runPreflight(root, wp, ct);
       await this.requireClaudeLogin();
+      this.takeWait(root, wp, ct);
       this.store.archiveSession(root, wp, ct, `retry: ${rec.lastOutcome ?? 'unfinished'} 세션을 새 세션으로 다시 실행`);
-      const sessionId = crypto.randomUUID();
-      this.store.setSession(root, wp, ct, { sessionId, branch: snap.branch, startHead: snap.head, runs: 0, extraAllow: [] });
-      this.launch(root, pkg, task, sessionId, false, buildTaskPrompt(pkg, task));
+      this.launchNew(root, snap, pkg, task, opts);
     });
+  }
+
+  // ───────────────────────── 한도 초기화 후 자동 재개 ─────────────────────────
+
+  /** 직접 실행하기 전에 남은 예약의 실행 권한을 가져온다. 다른 앱 프로세스가 이미 이어갔으면 실행하지 않는다. */
+  private takeWait(root: string, wp: string, ct: string) {
+    const wait = this.store.getSession(root, wp, ct)?.wait;
+    if (!wait) return;
+    this.closeWait(root, wait, undefined);
+  }
+
+  /** 예약의 권한을 가져와 끝낸다. 취소도 권한을 가져와야 같은 예약을 읽어 둔 다른 앱 창이 나중에 실행하지 않는다. */
+  private closeWait(root: string, wait: ResumeWait, note: string | undefined) {
+    if (this.store.claimWait(wait.id) === 'taken') {
+      this.takenWaits.add(wait.id);
+      this.emit('resume-changed');
+      throw new UserError('다른 앱 창에서 이 자동 재개 예약을 이미 처리했어요. 그 창에서 결과를 확인하세요. 열린 창이 없으면 앱을 다시 켜세요.');
+    }
+    this.endWait(root, wait, note);
+    this.store.settleWait(wait.id);
+  }
+
+  /** 예약을 끝내고 이유를 남긴다. 그 사이 다른 예약으로 바뀌었으면 건드리지 않는다. */
+  private endWait(root: string, wait: ResumeWait, note: string | undefined) {
+    const rec = this.store.getSession(root, wait.wp, wait.ct);
+    if (rec?.wait?.id !== wait.id) return;
+    this.store.setSession(root, wait.wp, wait.ct, { ...rec, wait: undefined, resumeNote: note });
+    this.emit('resume-changed');
+  }
+
+  /** Claude 실행에 영향을 주는 CT 계약과 실행 설정. PC마다 다른 실행 파일 위치는 넣지 않는다. */
+  private runContract(root: string, pkg: PackageDef, task: TaskDef): string {
+    const { claude, verifyTimeoutMinutes } = this.wf!.project;
+    const parts = [pkg.branch, pkg.base, buildTaskPrompt(pkg, task), this.allowFor(root, pkg, task), this.protectedFor(pkg), task.verify, claude, verifyTimeoutMinutes];
+    return crypto.createHash('sha1').update(JSON.stringify(parts)).digest('hex');
+  }
+
+  /** 자동 재개를 선택한 실행이 성공하지 못하고 끝났을 때: 예약하거나, 예약하지 않은 이유를 남긴다. */
+  private async afterStopped(root: string, pkg: PackageDef, task: TaskDef, contract: string, sessionId: string, runs: number, reason: RunStopReason, resetsAt?: number) {
+    /** 끝난 뒤 직접 실행하거나 기록을 정리했으면 아무것도 덮어쓰지 않는다. */
+    const current = () => {
+      const rec = this.store.getSession(root, pkg.id, task.id);
+      return rec?.sessionId === sessionId && rec.runs === runs && rec.autoResume && !this.active ? rec : undefined;
+    };
+    const note = (why: string) => {
+      const rec = current();
+      if (rec) this.store.setSession(root, pkg.id, task.id, { ...rec, resumeNote: `${why}. 자동 재개를 예약하지 않았어요. ${MANUAL_NEXT}` });
+      this.emit('resume-changed');
+    };
+    if (reason !== 'limit') return note(NO_RESUME_REASON[reason] ?? '실행이 멈췄어요');
+    const now = Date.now();
+    if (!resetsAt || now - resetsAt > RESUME_PAST_MS || resetsAt - now > RESUME_MAX_WAIT_MS) return note('사용량 한도에 걸렸지만 받은 초기화 시각이 올바르지 않아요');
+    // PC 시계가 빠르면 서버에서는 아직 초기화 전이라 같은 시각으로 다시 거절된다. 간격을 늘리며 정해진 횟수만 다시 예약한다.
+    const early = resetsAt <= now ? (current()?.earlyResumes ?? 0) : undefined;
+    if (early !== undefined && early >= RESUME_RETRY_STEPS.length) return note('초기화 시각이 지났는데도 사용량 한도로 계속 거절돼요. PC 시계가 맞는지 확인하세요');
+    try {
+      const [branch, tree] = await Promise.all([currentBranch(root), treeState(root)]);
+      const rec = current();
+      if (!rec) return;
+      if (branch !== rec.branch || tree.head !== rec.startHead) return note('실행 중에 브랜치나 HEAD가 바뀌었어요');
+      const wait: ResumeWait = {
+        id: crypto.randomUUID(),
+        repo: repoKey(root),
+        wp: pkg.id,
+        ct: task.id,
+        sessionId,
+        branch,
+        head: tree.head,
+        fingerprint: tree.fingerprint,
+        contract,
+        resetsAt,
+        resumeAt: early === undefined ? resetsAt + resumeMarginMs() : now + resumeRetryMs(early),
+        createdAt: new Date().toISOString(),
+      };
+      this.store.setSession(root, pkg.id, task.id, { ...rec, wait, resumeNote: undefined, earlyResumes: early === undefined ? undefined : early + 1 });
+      this.emit('resume-changed');
+      this.armResume();
+    } catch (e) {
+      note(`작업 트리를 확인하지 못했어요 (${(e as Error).message.split('\n')[0]})`);
+    }
+  }
+
+  private pendingWaits(): ResumeWait[] {
+    return this.root ? this.store.waits(this.root).filter((w) => !this.takenWaits.has(w.id)) : [];
+  }
+
+  /** 열린 저장소의 가장 이른 예약에 맞춰 타이머를 건다. 멈춰 있던 시간(절전)과 무관하게 매번 현재 시각으로 다시 판단한다. */
+  private armResume(minDelay = 0) {
+    if (this.resumeTimer) clearTimeout(this.resumeTimer);
+    this.resumeTimer = undefined;
+    if (this.disposed) return;
+    const next = Math.min(...this.pendingWaits().map((w) => w.resumeAt));
+    if (!Number.isFinite(next)) return;
+    this.resumeTimer = setTimeout(() => void this.checkResume(), Math.min(RESUME_POLL_MS, Math.max(minDelay, next - Date.now(), 0)));
+    this.resumeTimer.unref?.();
+  }
+
+  /** 시각이 지난 예약을 이어간다. 앱 시작·타이머·절전 복귀에서 부르며 겹쳐 불러도 하나씩만 실행한다. */
+  async checkResume(): Promise<void> {
+    if (this.resuming || this.disposed) return;
+    this.resuming = true;
+    try {
+      const due = this.pendingWaits().find((w) => w.resumeAt <= Date.now());
+      // 다른 작업 중이면 끝난 뒤 다시 확인한다.
+      if (due && !this.busy()) await this.resumeRun(this.requireRoot(), due);
+    } finally {
+      this.resuming = false;
+      this.armResume(1000);
+    }
+  }
+
+  private async resumeRun(root: string, wait: ResumeWait): Promise<void> {
+    try {
+      await this.prepareRun(async () => {
+        const rec = this.store.getSession(root, wait.wp, wait.ct);
+        if (rec?.wait?.id !== wait.id) return;
+        if (wait.repo !== repoKey(root) || rec.sessionId !== wait.sessionId) throw new UserError('예약한 저장소나 세션이 지금 기록과 달라요.');
+        const { pkg, task } = await this.runPreflight(root, wait.wp, wait.ct, true);
+        await this.requireClaudeLogin(true);
+        if (this.runContract(root, pkg, task) !== wait.contract) throw new UserError('대기하는 동안 CT 정의나 실행 설정이 바뀌었어요.');
+        const [branch, tree] = await Promise.all([currentBranch(root), treeState(root)]);
+        if (branch !== wait.branch) throw new UserError(`대기하는 동안 브랜치가 바뀌었어요 (${wait.branch} → ${branch}).`);
+        if (!tree.head) throw new RetryableError('Git에서 HEAD를 읽지 못했어요.');
+        if (tree.head !== wait.head) throw new UserError(`대기하는 동안 HEAD가 바뀌었어요 (${wait.head.slice(0, 7)} → ${tree.head.slice(0, 7)}).`);
+        if (tree.fingerprint !== wait.fingerprint) throw new UserError('대기하는 동안 작업 트리의 파일이 바뀌었어요.');
+        // 앱을 끝내는 중이면 예약을 남겨 다음 실행에서 이어간다.
+        if (this.disposed) return;
+        // 검사하는 사이 취소했으면 실행하지 않는다. 여기부터 실행까지는 비동기 작업이 없어 다른 실행이 끼어들지 못한다.
+        if (this.store.getSession(root, wait.wp, wait.ct)?.wait?.id !== wait.id) return;
+        const claim = this.store.claimWait(wait.id);
+        if (claim === 'taken') {
+          this.takenWaits.add(wait.id);
+          this.emit('resume-changed');
+          return;
+        }
+        if (claim === 'done') throw new UserError('이미 처리한 예약이에요.');
+        this.endWait(root, wait, undefined);
+        this.store.settleWait(wait.id);
+        this.launch(root, pkg, task, wait.sessionId, true, buildResumePrompt(task), { text: '', allowPaths: [], auto: true });
+      });
+    } catch (e) {
+      if ((!(e instanceof UserError) || e instanceof RetryableError) && this.postponeWait(root, wait, e as Error)) return;
+      this.endWait(root, wait, `자동으로 이어가지 않았어요. ${(e as Error).message} ${MANUAL_NEXT}`);
+    }
+  }
+
+  /** 일시적인 오류로 확인하지 못한 예약을 미룬다. 정해진 횟수를 다 썼으면 false. */
+  private postponeWait(root: string, wait: ResumeWait, e: Error): boolean {
+    const rec = this.store.getSession(root, wait.wp, wait.ct);
+    const n = wait.retries ?? 0;
+    if (rec?.wait?.id !== wait.id || this.disposed) return true;
+    if (n >= RESUME_RETRY_STEPS.length) return false;
+    const resumeNote = `재개 전 확인이 일시적으로 실패해 잠시 뒤 다시 시도해요 (${n + 1}/${RESUME_RETRY_STEPS.length}). ${e.message.split('\n')[0]}`;
+    this.store.setSession(root, wait.wp, wait.ct, { ...rec, wait: { ...wait, retries: n + 1, resumeAt: Date.now() + resumeRetryMs(n) }, resumeNote });
+    this.emit('resume-changed');
+    return true;
+  }
+
+  /** 자동 재개 예약 취소. 수정한 파일·세션·로그는 그대로 두고 기존 수동 흐름으로 이어간다. */
+  cancelResume(wp: string, ct: string, id: string): void {
+    const root = this.requireRoot();
+    const wait = this.store.getSession(root, wp, ct)?.wait;
+    if (!wait || wait.id !== id || this.takenWaits.has(id)) throw new UserError('취소할 자동 재개 예약이 없어요. 이미 이어갔거나 끝난 예약이에요.');
+    this.closeWait(root, wait, `자동 재개 예약을 취소했어요. ${MANUAL_NEXT}`);
+    this.armResume();
+  }
+
+  /** 앱을 끝낼 때 타이머를 정리한다. 예약은 저장돼 있어 다음 실행에서 다시 확인한다. */
+  dispose() {
+    this.disposed = true;
+    this.design.dispose();
+    if (this.resumeTimer) clearTimeout(this.resumeTimer);
+    this.resumeTimer = undefined;
   }
 
   /** 같은 세션으로 수정 요청 */
@@ -891,7 +1355,7 @@ export class WorkflowService extends EventEmitter {
       const prot = allowPaths.filter((p) => classify(p) === 'protected');
       if (prot.length) throw new UserError(`보호 경로는 허용할 수 없어요: ${prot.join(', ')}`);
       const extra = Array.from(new Set([...(rec.extraAllow ?? []), ...allowPaths]));
-      this.store.setSession(root, wp, ct, { ...rec, extraAllow: extra });
+      this.store.setSession(root, wp, ct, { ...(this.store.getSession(root, wp, ct) ?? rec), extraAllow: extra });
       parts.push(`사용자가 이번 작업에 다음 경로 수정을 추가로 허용했다:\n${allowPaths.map((p) => `- ${p}`).join('\n')}\n앞서 거부된 편집이 필요했다면 이어서 진행하라.`);
     }
     if (req.text.trim()) parts.push(req.text.trim());
@@ -904,6 +1368,9 @@ export class WorkflowService extends EventEmitter {
       parts.push(`검증 "${failed.name}" (\`${failed.command}\`)이 실패했다 (종료 코드 ${failed.exitCode}). 마지막 출력:\n\`\`\`\n${lines}\n\`\`\``);
     }
     if (!parts.length) throw new UserError('추가 작업 내용을 입력하세요.');
+    // 직접 이어가면 남은 자동 재개 예약은 끝난다. 자동 재개 선택도 이 실행에는 적용하지 않는다.
+    this.takeWait(root, wp, ct);
+    this.store.setSession(root, wp, ct, { ...(this.store.getSession(root, wp, ct) ?? rec), autoResume: undefined });
     this.launch(root, pkg, task, rec.sessionId, true, buildRevisePrompt(parts.join('\n\n')), { text: req.text.trim(), attachedCheck, allowPaths });
   }
 
@@ -931,8 +1398,12 @@ export class WorkflowService extends EventEmitter {
       logInfo: { repo: repoKey(root), request },
       classify: makeClassifier(allow, protect),
     });
+    const contract = this.runContract(root, pkg, task);
     this.active = { wp: pkg.id, ct: task.id, sessionId, run };
-    const actId = this.beginActivity({ kind: 'claude', label: resume ? 'Claude 추가 작업 실행 중' : 'Claude 실행 중', wp: pkg.id, target: task.id, cancellable: true });
+    const prev = this.store.getSession(root, pkg.id, task.id);
+    if (prev?.resumeNote || prev?.verifyNote) this.store.setSession(root, pkg.id, task.id, { ...prev, resumeNote: undefined, verifyNote: undefined });
+    const label = request?.auto ? 'Claude 자동 재개 실행 중' : resume ? 'Claude 추가 작업 실행 중' : 'Claude 실행 중';
+    const actId = this.beginActivity({ kind: 'claude', label, wp: pkg.id, target: task.id, cancellable: true });
     run.on('event', (event: RunEvent) => {
       if (event.type !== 'started' && event.type !== 'done') this.touchActivity(actId);
       if (event.type === 'done') {
@@ -941,6 +1412,9 @@ export class WorkflowService extends EventEmitter {
         this.endActivity(actId);
         const rec = this.store.getSession(root, pkg.id, task.id);
         if (rec) this.store.setSession(root, pkg.id, task.id, { ...rec, runs: rec.runs + 1, lastOutcome: event.outcome });
+        if (rec?.autoResume && event.reason && event.reason !== 'cancelled') {
+          void this.afterStopped(root, pkg, task, contract, sessionId, rec.runs + 1, event.reason, event.resetsAt);
+        }
       }
       const msg: RunEventMessage = { wp: pkg.id, ct: task.id, event, seq: ++this.runSeq };
       // 새 실행이면 로그를 새로 시작하고, 수정 요청은 이어 붙인다 (화면과 같은 규칙).
@@ -955,7 +1429,12 @@ export class WorkflowService extends EventEmitter {
       if (event.type === 'done' && event.outcome === 'success' && task.verify.some((v) => v.kind === 'run')) {
         status(root)
           .then((entries) => (entries.length ? this.verify(pkg.id, task.id) : undefined))
-          .catch(() => {});
+          .catch((e: Error) => {
+            // 그 사이 직접 검증이나 추가 작업을 시작했으면 그 결과를 따른다.
+            if (this.verifying || this.active || this.preparing) return;
+            this.setVerifyNote(root, pkg.id, task.id, `검증을 시작하지 못했어요: ${e.message}`);
+            this.emit('resume-changed');
+          });
       }
     });
     run.start();
@@ -986,6 +1465,11 @@ export class WorkflowService extends EventEmitter {
 
   // ───────────────────────── 검증 ─────────────────────────
 
+  private setVerifyNote(root: string, wp: string, ct: string, note: string | undefined) {
+    const rec = this.store.getSession(root, wp, ct);
+    if (rec && rec.verifyNote !== note) this.store.setSession(root, wp, ct, { ...rec, verifyNote: note });
+  }
+
   private verifyItems(wp: string, scope: string): VerifyItem[] {
     if (scope === PACKAGE_SCOPE) return this.pkgOf(wp).verify;
     return this.find(wp, scope).task.verify;
@@ -999,7 +1483,8 @@ export class WorkflowService extends EventEmitter {
     const fresh = !!rec && rec.fingerprint === fp;
     const runCount = items.filter((i) => i.kind === 'run').length;
     const passed = runCount === 0 || (fresh && rec!.results.length === runCount && rec!.results.every((r) => r.outcome === 'passed'));
-    return { items, results: rec?.results, fresh, passed, at: rec?.at, logFile: rec?.logFile };
+    const note = scope === PACKAGE_SCOPE ? undefined : this.store.getSession(root, wp, scope)?.verifyNote;
+    return { items, results: rec?.results, fresh, passed, at: rec?.at, logFile: rec?.logFile, note };
   }
 
   /** 검증 명령 실행. scope는 CT id 또는 PACKAGE_SCOPE(통합 검증). */
@@ -1027,7 +1512,16 @@ export class WorkflowService extends EventEmitter {
     const ue = detectUnreal(root);
     const env = ue.engineRoot && !process.env.UE_ROOT ? { UE_ROOT: ue.engineRoot } : undefined;
     const run = new VerifyRun({ cwd: root, items, timeoutMs: this.wf!.project.verifyTimeoutMinutes * 60_000, logFile, env });
+    // 위 검사를 하는 사이에 다른 실행이 시작됐으면 함께 돌리지 않는다.
+    this.requireIdle();
     this.verifying = { wp, scope, run };
+    try {
+      await run.open();
+    } catch (e) {
+      this.verifying = undefined;
+      throw new UserError(`검증 로그 파일을 만들지 못했어요: ${(e as Error).message}`);
+    }
+    if (scope !== PACKAGE_SCOPE) this.setVerifyNote(root, wp, scope, undefined);
     const actId = this.beginActivity({ kind: 'verify', label: scope === PACKAGE_SCOPE ? '통합 검증 실행 중' : '검증 실행 중', wp, target: scope, cancellable: true });
     run.on('event', async (event: VerifyEvent) => {
       if (event.type === 'output' || event.type === 'check-start') this.touchActivity(actId);
@@ -1036,10 +1530,12 @@ export class WorkflowService extends EventEmitter {
         if (a) a.detail = `${event.index + 1}/${items.length} ${event.name}`;
       }
       if (event.type === 'done') {
-        // 검증 도중 작업 트리가 바뀌었으면 결과를 저장하지 않는다.
+        // 검증 도중 작업 트리가 바뀌었으면 어떤 내용을 검사한 결과인지 알 수 없으므로 현재 내용의 결과로 인정하지 않는다 (지문이 절대 맞지 않게 남긴다).
         const after = await treeFingerprint(root).catch(() => '');
-        if (event.outcome !== 'cancelled' && after === fingerprint) {
-          this.store.setVerify(root, wp, scope, { fingerprint, results: event.results, at: new Date().toISOString(), logFile });
+        if (event.outcome !== 'cancelled') {
+          const same = after === fingerprint;
+          this.store.setVerify(root, wp, scope, { fingerprint: same ? fingerprint : `changed:${fingerprint}`, results: event.results, at: new Date().toISOString(), logFile });
+          if (!same && scope !== PACKAGE_SCOPE) this.setVerifyNote(root, wp, scope, '검증하는 동안 파일이 바뀌어 이 결과를 지금 내용의 결과로 쓰지 않아요. 다시 검증하세요.');
         }
         this.verifying = undefined;
         this.endActivity(actId);
@@ -1047,7 +1543,12 @@ export class WorkflowService extends EventEmitter {
       const msg: VerifyEventMessage = { wp, scope, event };
       this.emit('verify-event', msg);
     });
-    run.start();
+    run.start().catch((e: Error) => {
+      this.verifying = undefined;
+      this.endActivity(actId);
+      if (scope !== PACKAGE_SCOPE) this.setVerifyNote(root, wp, scope, `검증을 끝내지 못했어요: ${e.message}`);
+      this.emit('verify-event', { wp, scope, event: { type: 'done', outcome: 'failed', results: [], logFile } } satisfies VerifyEventMessage);
+    });
   }
 
   cancelVerify(): void {

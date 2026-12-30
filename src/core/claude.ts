@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import type { Denial, PathCategory, RunEvent, RunOutcome } from '../shared/types.js';
+import type { Denial, PathCategory, RunEvent, RunOutcome, RunStopReason } from '../shared/types.js';
 import { logFooter, logHeader, type RunLogInfo } from './conversation.js';
 import { normalizePath } from './guard.js';
 import { personalClaudeExe } from './personal.js';
@@ -126,6 +126,17 @@ function textOf(content: unknown): string {
   return '';
 }
 
+/**
+ * rate_limit_event의 resetsAt을 epoch ms로 바꾼다. 공식 스키마에는 단위가 없지만 실제 로그의 값은 초 단위였다.
+ * 숫자가 아니거나 0 이하면 undefined.
+ */
+export function resetTimeMs(v: unknown): number | undefined {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return undefined;
+  return v < 1e12 ? v * 1000 : v;
+}
+
+const AUTH_ERRORS = ['authentication_failed', 'oauth_org_not_allowed', 'account_on_hold'];
+
 /** Claude 실행 한 번. 'event' 이벤트로 RunEvent를 내보내고, 마지막에 'done' 이벤트를 한 번 보낸다. */
 export class ClaudeRun extends EventEmitter {
   private child?: ChildProcess;
@@ -134,7 +145,11 @@ export class ClaudeRun extends EventEmitter {
   private finished = false;
   private stderrTail = '';
   private toolNames = new Map<string, string>();
-  private result?: { subtype: string; isError: boolean; text?: string; numTurns?: number; costUsd?: number; denials: unknown[] };
+  /** 마지막으로 받은 한도 상태. 거절 뒤 다시 허용되거나 작업이 이어지면 중단 원인으로 보지 않는다. */
+  private limit?: { rejected: boolean; resetsAt?: number; credits: boolean };
+  /** 마지막 assistant 메시지의 오류 종류 (SDKAssistantMessageError) */
+  private assistantError?: string;
+  private result?: { subtype: string; isError: boolean; apiStatus?: number; text?: string; numTurns?: number; costUsd?: number; denials: unknown[] };
   private timer?: NodeJS.Timeout;
   private log?: fs.WriteStream;
   /** 로그가 파일에 모두 쓰이면 끝난다. */
@@ -171,7 +186,7 @@ export class ClaudeRun extends EventEmitter {
     this.logClosed = new Promise((resolve) => this.log!.once('close', () => resolve()));
     const args = buildClaudeArgs(this.o);
 
-    this.emitEvent({ type: 'started', sessionId: this.o.sessionId, resume: this.o.resume, prompt: this.o.prompt });
+    this.emitEvent({ type: 'started', sessionId: this.o.sessionId, resume: this.o.resume, prompt: this.o.prompt, auto: this.o.logInfo.request?.auto });
     try {
       // 실행 직전에도 한 번 더 확인한다 (테스트 모드에서 실제 Claude로 넘어가지 않도록).
       assertClaudeAllowed(this.o.exe);
@@ -232,9 +247,17 @@ export class ClaudeRun extends EventEmitter {
       case 'system':
         if (m.subtype === 'init') this.emitEvent({ type: 'init', model: m.model });
         break;
+      case 'rate_limit_event': {
+        const info = m.rate_limit_info ?? {};
+        this.limit = { rejected: info.status === 'rejected', resetsAt: resetTimeMs(info.resetsAt), credits: info.errorCode === 'credits_required' };
+        break;
+      }
       case 'assistant':
+        this.assistantError = typeof m.error === 'string' ? m.error : undefined;
         for (const c of m.message?.content ?? []) {
           if (c.type === 'tool_use') {
+            // 거절 뒤에도 모델이 계속 일했으면 그 거절 때문에 멈춘 것이 아니다.
+            if (this.limit?.rejected) this.limit = undefined;
             this.toolNames.set(c.id, c.name);
             this.emitEvent({ type: 'tool', name: c.name, target: this.describe(c.input) });
           } else if (c.type === 'text' && c.text?.trim()) {
@@ -257,7 +280,8 @@ export class ClaudeRun extends EventEmitter {
         this.result = {
           subtype: String(m.subtype ?? ''),
           isError: Boolean(m.is_error),
-          text: typeof m.result === 'string' ? m.result : undefined,
+          apiStatus: typeof m.api_error_status === 'number' ? m.api_error_status : undefined,
+          text: typeof m.result === 'string' ? m.result : Array.isArray(m.errors) ? m.errors.filter((x: unknown) => typeof x === 'string').join('\n') || undefined : undefined,
           numTurns: m.num_turns,
           costUsd: m.total_cost_usd,
           denials: Array.isArray(m.permission_denials) ? m.permission_denials : [],
@@ -279,6 +303,19 @@ export class ClaudeRun extends EventEmitter {
     });
   }
 
+  /** 오류로 끝난 원인. 다른 원인이 분명하면 한도 거절을 받았더라도 한도 때문이라고 보지 않는다. */
+  private stopReason(): RunStopReason {
+    const { subtype = '', apiStatus, text = '' } = this.result ?? {};
+    const err = this.assistantError;
+    if (subtype === 'error_max_turns') return 'max-turns';
+    const said = `${text}\n${this.stderrTail}`;
+    if (/No conversation found/i.test(said)) return 'session';
+    if ((err && AUTH_ERRORS.includes(err)) || apiStatus === 401 || apiStatus === 403 || /Invalid API key|run \/login/i.test(said)) return 'auth';
+    if (err === 'billing_error' || apiStatus === 402 || (this.limit?.rejected && this.limit.credits)) return 'credits';
+    if (!this.limit?.rejected || (err && err !== 'rate_limit') || (apiStatus !== undefined && apiStatus !== 429)) return 'error';
+    return this.limit.resetsAt ? 'limit' : 'limit-no-reset';
+  }
+
   private finish(code: number | null, spawnError?: string) {
     if (this.finished) return;
     this.finished = true;
@@ -286,19 +323,22 @@ export class ClaudeRun extends EventEmitter {
 
     let outcome: RunOutcome;
     let message: string | undefined;
+    let reason: RunStopReason | undefined;
     if (spawnError) {
+      reason = 'error';
       outcome = 'error';
       message = spawnError;
     } else if (this.cancelled) {
-      outcome = 'cancelled';
+      outcome = reason = 'cancelled';
       message = '사용자가 실행을 중단했어요.';
     } else if (this.timedOut) {
-      outcome = 'timeout';
+      outcome = reason = 'timeout';
       message = `제한 시간(${Math.round(this.o.timeoutMs / 60000)}분)을 넘겨 실행을 중단했어요.`;
     } else if (code === 0 && this.result && !this.result.isError) {
       outcome = 'success';
     } else {
       outcome = 'error';
+      reason = this.stopReason();
       if (this.result?.subtype === 'error_max_turns') message = `최대 턴 수(${this.o.maxTurns})를 넘겨 Claude가 멈췄어요.`;
       else if (this.result) message = `Claude가 오류로 끝났어요 (${this.result.subtype}). ${this.result.text ?? ''}`.trim();
       else message = `Claude가 결과 없이 종료됐어요 (종료 코드 ${code}). ${this.stderrTail.trim().split('\n').slice(-3).join(' ')}`.trim();
@@ -310,6 +350,8 @@ export class ClaudeRun extends EventEmitter {
       outcome,
       exitCode: code,
       message,
+      reason,
+      resetsAt: reason === 'limit' ? this.limit?.resetsAt : undefined,
       resultText: this.result?.text,
       numTurns: this.result?.numTurns,
       costUsd: this.result?.costUsd,

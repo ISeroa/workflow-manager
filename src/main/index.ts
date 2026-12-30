@@ -1,7 +1,7 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, powerMonitor, shell } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Activity, CommitRequest, FixAction, IpcResult, LocalSettings, PathKind, PrRequest, RebaseMode, ThemeChoice, ReviseRequest, RunEventMessage, VerifyEventMessage, ViewerKind, ViewState } from '../shared/types.js';
+import type { Activity, CommitRequest, DesignEdit, FixAction, IpcResult, LocalSettings, PathKind, PrRequest, RebaseMode, ThemeChoice, ReviseRequest, RunEventMessage, RunOptions, VerifyEventMessage, ViewerKind, ViewState } from '../shared/types.js';
 import { findTools, runDoctor } from '../core/doctor.js';
 import { refreshPath, runFix } from '../core/installer.js';
 import { UserError, WorkflowService } from '../core/service.js';
@@ -17,6 +17,8 @@ import { runRecoverySmoke } from './smoke-recovery.js';
 import { runPrTitleSmoke } from './smoke-prtitle.js';
 import { runGuideSmoke } from './smoke-guide.js';
 import { runFollowupSmoke } from './smoke-followup.js';
+import { runDesignSmoke } from './smoke-design.js';
+import { runResumeSmoke } from './smoke-resume.js';
 
 // 스모크 테스트로 켜졌으면 테스트 모드: 실제(유료) Claude·로그인을 쓰지 않는다 (WF_CLAUDE_EXE에 fake가 없으면 실패).
 if (process.argv.some((a) => a.startsWith('--smoke'))) {
@@ -40,6 +42,8 @@ async function wrap<T>(fn: () => Promise<T> | T): Promise<IpcResult<T>> {
 
 /** 별도 창(읽기 전용)에서도 부를 수 있는 조회 전용 호출. 나머지 변경 조작은 본창에서만 받는다. */
 const VIEWER_ALLOWED = new Set(['wf:snapshot', 'wf:changes', 'wf:runLog', 'wf:settings']);
+
+const asRunOptions = (o: unknown): RunOptions => ({ autoResume: (o as RunOptions | undefined)?.autoResume === true });
 
 const asMode = (m: unknown): RebaseMode => (m === 'parent' || m === 'target' ? m : 'base');
 
@@ -121,8 +125,11 @@ function registerIpc() {
   handle('wf:branches', () => wrap(() => service.branchView()));
   handle('wf:switchBranch', (_e, name: string) => wrap(() => service.switchBranch(String(name))));
   handle('wf:commitPlan', (_e, wp: string) => wrap(() => service.commitPlan(wp)));
-  handle('wf:start', (_e, wp: string, ct: string) => wrap(async () => (await service.start(wp, ct), null)));
-  handle('wf:restart', (_e, wp: string, ct: string, expected: string) => wrap(async () => (await service.restart(wp, ct, String(expected)), null)));
+  handle('wf:start', (_e, wp: string, ct: string, opts?: RunOptions) => wrap(async () => (await service.start(wp, ct, asRunOptions(opts)), null)));
+  handle('wf:restart', (_e, wp: string, ct: string, expected: string, opts?: RunOptions) =>
+    wrap(async () => (await service.restart(wp, ct, String(expected), asRunOptions(opts)), null)),
+  );
+  handle('wf:cancelResume', (_e, wp: string, ct: string, id: string) => wrap(() => (service.cancelResume(String(wp), String(ct), String(id)), null)));
   handle('wf:revise', (_e, wp: string, ct: string, req: ReviseRequest) => wrap(async () => (await service.revise(wp, ct, req), null)));
   handle('wf:cancel', () => wrap(() => (service.cancel(), null)));
   handle('wf:changes', (_e, wp: string, ct: string) => wrap(() => service.changes(wp, ct)));
@@ -148,6 +155,26 @@ function registerIpc() {
   );
   handle('wf:copyText', (_e, text: string) => wrap(() => (clipboard.writeText(String(text)), null)));
   handle('wf:createPr', (_e, wp: string, req: PrRequest) => wrap(() => service.createPr(wp, req)));
+  handle('wf:codexStatus', () => wrap(() => service.design.codex.status(service.repoRoot)));
+  const repo = () => {
+    if (!service.repoRoot) throw new UserError('먼저 저장소를 선택하세요.');
+    return service.repoRoot;
+  };
+  handle('wf:designList', () => wrap(() => service.design.list(repo())));
+  handle('wf:designCreate', () => wrap(() => service.designCreate()));
+  handle('wf:designOpen', (_e, id: string) => wrap(() => service.design.view(repo(), String(id))));
+  handle('wf:designDelete', (_e, id: string) => wrap(() => (service.design.remove(repo(), String(id)), null)));
+  handle('wf:designSend', (_e, id: string, text: string) => wrap(() => service.designSend(String(id), String(text))));
+  handle('wf:designCancel', (_e, id: string) => wrap(() => (service.design.cancel(String(id)), null)));
+  handle('wf:designEdit', (_e, id: string, edit: DesignEdit) => {
+    const s = (v: unknown) => (typeof v === 'string' ? v : undefined);
+    const file = edit?.file ? { name: String(edit.file.name), text: String(edit.file.text) } : undefined;
+    return wrap(() => service.design.edit(repo(), String(id), { rev: Number(edit?.rev), file, wp: s(edit?.wp), branch: s(edit?.branch), base: s(edit?.base) }));
+  });
+  handle('wf:designCheck', (_e, id: string) => wrap(() => service.designCheck(String(id))));
+  handle('wf:designRegister', (_e, id: string, x: { rev: number; baseHash: string }) =>
+    wrap(() => service.designRegister(String(id), { rev: Number(x?.rev), baseHash: String(x?.baseHash) })),
+  );
   handle('wf:doctor', () => wrap(() => runDoctor(service.repoRoot)));
   handle('wf:fix', (_e, action: FixAction) =>
     wrap(async () => {
@@ -334,6 +361,11 @@ app.whenReady().then(async () => {
   service.on('run-event', (msg: RunEventMessage) => broadcast('wf:run-event', msg));
   service.on('verify-event', (msg: VerifyEventMessage) => broadcast('wf:verify-event', msg));
   service.on('activity', (list: Activity[]) => broadcast('wf:activity', list));
+  service.design.on('change', (id: string) => broadcast('wf:design-changed', id));
+  service.on('resume-changed', () => broadcast('wf:resume-changed', null));
+  // 절전 중에는 타이머가 멈추므로 깨어나면 예약을 바로 다시 확인한다.
+  powerMonitor.on('resume', () => void service.checkResume());
+  app.on('will-quit', () => service.dispose());
   registerIpc();
   createWindow();
   if (process.argv.includes('--smoke')) runSmoke(win!, service);
@@ -347,6 +379,8 @@ app.whenReady().then(async () => {
   if (process.argv.includes('--smoke-prtitle')) runPrTitleSmoke(win!, service);
   if (process.argv.includes('--smoke-guide')) runGuideSmoke(win!, service);
   if (process.argv.includes('--smoke-followup')) runFollowupSmoke(win!, service);
+  if (process.argv.includes('--smoke-resume')) runResumeSmoke(win!, service);
+  if (process.argv.includes('--smoke-design')) runDesignSmoke(win!, service);
 });
 
 app.on('window-all-closed', () => app.quit());

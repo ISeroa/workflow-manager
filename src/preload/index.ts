@@ -8,8 +8,9 @@ const api: WfApi = {
   branches: () => ipcRenderer.invoke('wf:branches'),
   switchBranch: (name) => ipcRenderer.invoke('wf:switchBranch', name),
   commitPlan: (wp) => ipcRenderer.invoke('wf:commitPlan', wp),
-  start: (wp, ct) => ipcRenderer.invoke('wf:start', wp, ct),
-  restart: (wp, ct, expected) => ipcRenderer.invoke('wf:restart', wp, ct, expected),
+  start: (wp, ct, opts) => ipcRenderer.invoke('wf:start', wp, ct, opts),
+  restart: (wp, ct, expected, opts) => ipcRenderer.invoke('wf:restart', wp, ct, expected, opts),
+  cancelResume: (wp, ct, id) => ipcRenderer.invoke('wf:cancelResume', wp, ct, id),
   revise: (wp, ct, req) => ipcRenderer.invoke('wf:revise', wp, ct, req),
   cancel: () => ipcRenderer.invoke('wf:cancel'),
   changes: (wp, ct) => ipcRenderer.invoke('wf:changes', wp, ct),
@@ -45,6 +46,26 @@ const api: WfApi = {
     const h = (_e: unknown, msg: RunEventMessage) => cb(msg);
     ipcRenderer.on('wf:run-event', h);
     return () => ipcRenderer.removeListener('wf:run-event', h);
+  },
+  codexStatus: () => ipcRenderer.invoke('wf:codexStatus'),
+  designList: () => ipcRenderer.invoke('wf:designList'),
+  designCreate: () => ipcRenderer.invoke('wf:designCreate'),
+  designOpen: (id) => ipcRenderer.invoke('wf:designOpen', id),
+  designDelete: (id) => ipcRenderer.invoke('wf:designDelete', id),
+  designSend: (id, text) => ipcRenderer.invoke('wf:designSend', id, text),
+  designCancel: (id) => ipcRenderer.invoke('wf:designCancel', id),
+  designEdit: (id, edit) => ipcRenderer.invoke('wf:designEdit', id, edit),
+  designCheck: (id) => ipcRenderer.invoke('wf:designCheck', id),
+  designRegister: (id, expected) => ipcRenderer.invoke('wf:designRegister', id, expected),
+  onDesignChange: (cb) => {
+    const h = (_e: unknown, id: string) => cb(id);
+    ipcRenderer.on('wf:design-changed', h);
+    return () => ipcRenderer.removeListener('wf:design-changed', h);
+  },
+  onResumeChange: (cb) => {
+    const h = () => cb();
+    ipcRenderer.on('wf:resume-changed', h);
+    return () => ipcRenderer.removeListener('wf:resume-changed', h);
   },
   onVerifyEvent: (cb) => {
     const h = (_e: unknown, msg: VerifyEventMessage) => cb(msg);

@@ -26,6 +26,15 @@ export function buildTaskPrompt(pkg: PackageDef, task: TaskDef): string {
   return lines.join('\n');
 }
 
+/** 한도 초기화 후 같은 세션을 이어갈 때. 작업 정의는 세션에 이미 있으므로 반복하지 않는다. */
+export function buildResumePrompt(task: TaskDef): string {
+  return [
+    `## 작업 재개: ${task.id}`,
+    '사용량 한도로 실행이 중간에 끊겼고 지금 한도가 초기화됐다. 앞에서 받은 작업 정의와 완료 조건은 그대로다.',
+    '이미 수정한 파일은 그대로 남아 있다. 되돌리거나 처음부터 다시 하지 말고 남은 부분만 마쳐라.',
+  ].join('\n');
+}
+
 export function buildRevisePrompt(text: string): string {
   return ['## 수정 요청', text.trim()].join('\n');
 }

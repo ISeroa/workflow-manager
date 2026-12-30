@@ -199,6 +199,8 @@ export interface VerifyView {
   passed: boolean;
   at?: string;
   logFile?: string;
+  /** 자동 검증을 시작하지 못했거나 결과를 인정하지 않은 이유 */
+  note?: string;
 }
 
 export type VerifyEvent =
@@ -241,8 +243,33 @@ export interface TaskView {
     retry?: { blockers: string[] };
     /** 이 CT에서 보관된 이전 세션 수 */
     archived?: number;
+    /** 사용량 한도 초기화를 기다리는 자동 재개 예약 */
+    resume?: ResumeView;
+    /** 자동 재개를 예약하지 않았거나 예약을 끝낸 이유 */
+    resumeNote?: string;
   };
 }
+
+/** 한도 초기화 후 자동 재개 예약 */
+export interface ResumeView {
+  /** 예약 id. 취소할 때 화면에서 본 예약인지 확인한다. */
+  id: string;
+  /** Claude가 알려 준 한도 초기화 시각과 실제로 이어갈 시각 (epoch ms) */
+  resetsAt: number;
+  resumeAt: number;
+}
+
+/** 이번 CT 실행에만 적용하는 선택 */
+export interface RunOptions {
+  /** 한도 초기화 후 같은 세션으로 자동 재개 */
+  autoResume?: boolean;
+}
+
+/**
+ * 실행이 멈춘 원인. limit: 사용량 한도 거절이고 초기화 시각을 앎 (자동 재개 가능), limit-no-reset: 초기화 시각을 모름,
+ * credits: 크레딧 구매 필요, auth: 로그인 문제, session: 이어갈 세션을 찾지 못함, error: 그 밖의 오류
+ */
+export type RunStopReason = 'limit' | 'limit-no-reset' | 'credits' | 'auth' | 'session' | 'max-turns' | 'timeout' | 'cancelled' | 'error';
 
 export interface RemoteView {
   hasRemote: boolean;
@@ -433,7 +460,7 @@ export interface Denial {
 }
 
 export type RunEvent =
-  | { type: 'started'; sessionId: string; resume: boolean; prompt: string }
+  | { type: 'started'; sessionId: string; resume: boolean; prompt: string; /** 한도 초기화 후 자동 재개 */ auto?: boolean }
   | { type: 'init'; model?: string }
   | { type: 'tool'; name: string; target: string }
   | { type: 'tool-error'; name: string; message: string }
@@ -444,6 +471,10 @@ export type RunEvent =
       outcome: RunOutcome;
       exitCode: number | null;
       message?: string;
+      /** 성공이 아닐 때 멈춘 원인 */
+      reason?: RunStopReason;
+      /** reason이 limit일 때 한도 초기화 시각 (epoch ms) */
+      resetsAt?: number;
       resultText?: string;
       numTurns?: number;
       costUsd?: number;
@@ -522,6 +553,8 @@ export interface RunRequest {
   /** 실패 로그를 첨부한 검증 이름 */
   attachedCheck?: string;
   allowPaths: string[];
+  /** 사용자의 요청이 아니라 한도 초기화 후 앱이 자동으로 이어간 실행 */
+  auto?: boolean;
 }
 
 /** 작업 대화의 실행 한 번: 요청과 Claude의 결과 */
@@ -583,7 +616,7 @@ export interface PrRequest {
 /** 환경 점검 항목을 앱 안에서 해결하는 동작 */
 export type FixAction =
   | { kind: 'winget'; tool: 'git' | 'gh' | 'claude' | 'node' }
-  | { kind: 'login'; tool: 'claude' | 'gh' }
+  | { kind: 'login'; tool: 'claude' | 'gh' | 'codex' }
   | { kind: 'git-identity'; name?: string; email?: string };
 
 export interface FixResult {
@@ -607,6 +640,97 @@ export interface DoctorCheck {
   pathCustom?: string;
 }
 
+/** Codex CLI 설치·로그인 상태 */
+export interface CodexStatus {
+  exe?: string;
+  loggedIn: boolean;
+  /** 로그인 방식과 요금제 (계정 이름은 넣지 않는다) */
+  account?: string;
+  /** 설계에 쓸 모델 */
+  model?: string;
+  /** 설정된 모델을 쓸 수 없는 이유와 해결 방법 */
+  modelError?: string;
+  error?: string;
+}
+
+/** 설계 대화 한 줄. note는 앱이 남긴 안내 (취소, 오류 등) */
+export interface DesignMessage {
+  role: 'user' | 'codex' | 'note';
+  text: string;
+  at: string;
+  /** 이 응답으로 초안이 만들어지거나 바뀜 */
+  planned?: boolean;
+  error?: boolean;
+}
+
+/** 실패한 등록 시도. 브랜치가 만들어졌는지와 재시도에 필요한 값 */
+export interface DraftAttempt {
+  branch: string;
+  base: string;
+  baseHash: string;
+  /** 이 시도가 로컬 브랜치를 만들었음 */
+  created: boolean;
+  error: string;
+  at: string;
+}
+
+export interface DesignSummary {
+  id: string;
+  wp: string;
+  title: string;
+  updatedAt: string;
+  running: boolean;
+  hasPlan: boolean;
+}
+
+/** 앱에 보관 중인 WP 초안. 등록 전에는 저장소에 아무것도 쓰지 않는다. */
+export interface DesignDraft {
+  id: string;
+  title: string;
+  /** 초안 내용이 바뀔 때마다 늘어난다 */
+  rev: number;
+  wp: string;
+  branch: string;
+  base: string;
+  messages: DesignMessage[];
+  /** WP 폴더 기준 경로 → 내용 */
+  files: Record<string, string>;
+  running: boolean;
+  /** 응답 중인 내용과 지금 하는 일 */
+  partial?: string;
+  activity?: string;
+  /** 응답을 받기 전에 앱이 끝남 */
+  interrupted?: boolean;
+  attempt?: DraftAttempt;
+}
+
+export interface DesignEdit {
+  /** 화면에서 본 초안 (그 사이 바뀌면 거부) */
+  rev: number;
+  file?: { name: string; text: string };
+  wp?: string;
+  branch?: string;
+  base?: string;
+}
+
+/** 등록 전 검사 결과 */
+export interface DesignCheck {
+  rev: number;
+  base: string;
+  /** 새 브랜치를 만들 기준 (예: origin/master)과 Commit */
+  baseRef?: string;
+  baseHash?: string;
+  /** 고를 수 있는 기준 브랜치 */
+  bases: string[];
+  /** 초안을 고쳐야 하는 문제 */
+  errors: string[];
+  warnings: string[];
+  /** 저장소 상태 때문에 지금 등록할 수 없는 이유 */
+  blockers: string[];
+  /** 지난 시도에서 만든 브랜치에 이어서 등록함 */
+  retry?: boolean;
+}
+
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string };
 
 export interface WfApi {
@@ -616,9 +740,11 @@ export interface WfApi {
   branches(): Promise<IpcResult<BranchSwitchView>>;
   switchBranch(name: string): Promise<IpcResult<{ message: string }>>;
   commitPlan(wp: string): Promise<IpcResult<{ hash: string }>>;
-  start(wp: string, ct: string): Promise<IpcResult<null>>;
+  start(wp: string, ct: string, opts?: RunOptions): Promise<IpcResult<null>>;
   /** 실패한 세션을 보관하고 새 세션으로 다시 실행. expectedSessionId: 화면에서 본 세션 (그 사이 바뀌면 거부) */
-  restart(wp: string, ct: string, expectedSessionId: string): Promise<IpcResult<null>>;
+  restart(wp: string, ct: string, expectedSessionId: string, opts?: RunOptions): Promise<IpcResult<null>>;
+  /** 한도 초기화 후 자동 재개 예약을 취소한다. 수정한 파일·세션·로그는 그대로 둔다. */
+  cancelResume(wp: string, ct: string, id: string): Promise<IpcResult<null>>;
   revise(wp: string, ct: string, req: ReviseRequest): Promise<IpcResult<null>>;
   cancel(): Promise<IpcResult<null>>;
   changes(wp: string, ct: string): Promise<IpcResult<ChangesView>>;
@@ -654,9 +780,25 @@ export interface WfApi {
   pickPath(kind: PathKind): Promise<IpcResult<LocalSettings>>;
   clearPath(kind: PathKind): Promise<IpcResult<LocalSettings>>;
   fix(action: FixAction): Promise<IpcResult<FixResult>>;
+  codexStatus(): Promise<IpcResult<CodexStatus>>;
+  designList(): Promise<IpcResult<DesignSummary[]>>;
+  designCreate(): Promise<IpcResult<DesignDraft>>;
+  designOpen(id: string): Promise<IpcResult<DesignDraft>>;
+  designDelete(id: string): Promise<IpcResult<null>>;
+  designSend(id: string, text: string): Promise<IpcResult<DesignDraft>>;
+  designCancel(id: string): Promise<IpcResult<null>>;
+  designEdit(id: string, edit: DesignEdit): Promise<IpcResult<DesignDraft>>;
+  /** 초안과 저장소 상태를 검사한다. 저장소에는 아무것도 쓰지 않는다. */
+  designCheck(id: string): Promise<IpcResult<DesignCheck>>;
+  /** 확인한 초안(rev)과 기준 Commit으로 새 브랜치를 만들고 WP를 기록한다. */
+  designRegister(id: string, expected: { rev: number; baseHash: string }): Promise<IpcResult<{ wp: string; message: string }>>;
+  /** 초안의 대화·내용이 바뀌었을 때 */
+  onDesignChange(cb: (id: string) => void): () => void;
   onRunEvent(cb: (msg: RunEventMessage) => void): () => void;
   onVerifyEvent(cb: (msg: VerifyEventMessage) => void): () => void;
   onActivity(cb: (list: Activity[]) => void): () => void;
+  /** 자동 재개 예약이 생기거나, 실행으로 바뀌거나, 끝났을 때 */
+  onResumeChange(cb: () => void): () => void;
   /** 이번 앱 실행에서 메인 프로세스가 받아 둔 CT 실행 로그 (별도 창·새로고침 복원용) */
   runLog(wp: string, ct: string): Promise<IpcResult<RunEventMessage[]>>;
   /** CT의 작업 대화 (세션별, 시간순). 세션 로그 파일에서 복원하므로 앱을 다시 켜도 남는다. */

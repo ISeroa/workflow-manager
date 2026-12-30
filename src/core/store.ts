@@ -12,6 +12,37 @@ export interface SessionRecord {
   lastOutcome?: RunOutcome;
   /** 사용자가 이 CT에 추가로 허용한 범위 밖 경로 */
   extraAllow?: string[];
+  /** 이번 CT 실행에서 한도 초기화 후 자동 재개를 선택함 */
+  autoResume?: boolean;
+  /** 한도 초기화를 기다리는 자동 재개 예약 */
+  wait?: ResumeWait;
+  /** 자동 재개를 예약하지 않았거나 예약을 끝낸 이유 */
+  resumeNote?: string;
+  /** 이미 지난 초기화 시각으로 거절돼 짧은 간격으로 다시 예약한 횟수 (PC 시계가 서버보다 빠를 때) */
+  earlyResumes?: number;
+  /** 자동 검증을 시작하지 못했거나 결과를 인정하지 않은 이유 */
+  verifyNote?: string;
+}
+
+/** 자동 재개 예약. 재개 직전에 아래 값이 모두 그대로일 때만 같은 세션을 이어간다. */
+export interface ResumeWait {
+  id: string;
+  /** 저장소(repoKey)·WP·CT */
+  repo: string;
+  wp: string;
+  ct: string;
+  sessionId: string;
+  branch: string;
+  head: string;
+  /** 대기를 시작할 때의 작업 트리 지문 (Claude가 남긴 부분 수정 포함) */
+  fingerprint: string;
+  /** Claude를 실행할 때의 CT 계약과 실행 설정 해시 */
+  contract: string;
+  resetsAt: number;
+  resumeAt: number;
+  /** 재개 직전 확인이 일시적인 오류로 실패해 미룬 횟수 */
+  retries?: number;
+  createdAt: string;
 }
 
 /** 더 이상 이어서 실행하지 않는 세션 (예: Rebase로 HEAD가 바뀜). 기록과 로그는 남긴다. */
@@ -205,6 +236,9 @@ export class LocalStore {
   private data: StoreData;
   private readonly file: string;
   private notices: string[] = [];
+  /** 상태 파일을 읽은 시각. 이보다 나중에 생긴 실행 권한은 켜져 있는 다른 앱 창이 가져간 것이다. */
+  private readonly loadedAt = Date.now();
+  private claims = new Map<string, string>();
 
   constructor(readonly dir: string) {
     this.file = path.join(dir, 'state.json');
@@ -365,6 +399,54 @@ export class LocalStore {
     this.save();
   }
 
+  /** 이 저장소에서 자동 재개를 기다리는 예약 */
+  waits(root: string): ResumeWait[] {
+    return Object.values(this.data.repos[repoKey(root)]?.sessions ?? {}).flatMap((s) => (s.wait ? [s.wait] : []));
+  }
+
+  /**
+   * 예약을 처리할 권한을 하나만 준다. 같은 로컬 상태를 읽은 다른 앱 프로세스와 겹쳐도 먼저 파일을 만든 쪽만 처리한다.
+   * mine: 이 앱이 가져옴, taken: 켜져 있는 다른 앱 창이 가져감, done: 이미 처리했는데 기록에만 남은 예약.
+   * 이 앱이 상태를 읽기 전에 생겼고 처리를 마치지 못한 권한은 앱이 도중에 꺼진 것이므로, 다음 번호의 파일로 다시 가져온다.
+   */
+  claimWait(id: string): 'mine' | 'taken' | 'done' {
+    const dir = path.join(this.dir, 'claims');
+    fs.mkdirSync(dir, { recursive: true });
+    for (let n = 1; ; n++) {
+      const file = path.join(dir, n === 1 ? id : `${id}.${n}`);
+      try {
+        fs.writeFileSync(file, '', { flag: 'wx' });
+        this.claims.set(id, file);
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      }
+      if (fs.statSync(file).mtimeMs >= this.loadedAt) return 'taken';
+      if (fs.readFileSync(file, 'utf8')) return 'done';
+    }
+    // 오래된 기록은 더 필요 없다.
+    for (const f of fs.readdirSync(dir)) {
+      const p = path.join(dir, f);
+      try {
+        if (Date.now() - fs.statSync(p).mtimeMs > 60 * 86_400_000) fs.rmSync(p);
+      } catch {
+        /* 다른 프로세스가 먼저 지웠으면 무시 */
+      }
+    }
+    return 'mine';
+  }
+
+  /** 가져온 예약의 해제를 저장했음을 남긴다. 저장이 실패해 예약이 다시 읽혀도 두 번 실행하지 않는다. */
+  settleWait(id: string) {
+    const file = this.claims.get(id);
+    this.claims.delete(id);
+    try {
+      if (file) fs.writeFileSync(file, 'done');
+    } catch {
+      /* 남기지 못하면 다음 실행에서 처리하지 못한 예약으로 본다 */
+    }
+  }
+
   deleteSession(root: string, wp: string, ct: string) {
     delete this.repo(root).sessions[`${wp}/${ct}`];
     this.save();
@@ -377,7 +459,7 @@ export class LocalStore {
     for (const [key, rec] of Object.entries(r.sessions)) {
       const [w, ct] = key.split('/');
       if (w !== wp) continue;
-      (r.archivedSessions ??= []).push({ ...rec, wp: w, ct, archivedAt: new Date().toISOString(), reason });
+      (r.archivedSessions ??= []).push({ ...rec, wait: undefined, wp: w, ct, archivedAt: new Date().toISOString(), reason });
       delete r.sessions[key];
       n++;
     }
@@ -390,7 +472,7 @@ export class LocalStore {
     const r = this.repo(root);
     const rec = r.sessions[`${wp}/${ct}`];
     if (!rec) return undefined;
-    const archived: ArchivedSession = { ...rec, wp, ct, archivedAt: new Date().toISOString(), reason };
+    const archived: ArchivedSession = { ...rec, wait: undefined, wp, ct, archivedAt: new Date().toISOString(), reason };
     (r.archivedSessions ??= []).push(archived);
     delete r.sessions[`${wp}/${ct}`];
     this.save();

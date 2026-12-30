@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import type { DoctorCheck } from '../shared/types.js';
 import { claudeAuthStatus, claudeCommand, resolveClaudeExe } from './claude.js';
+import { resolveCodexExe } from './codex.js';
 import { gh, resolveGh } from './gh.js';
 import { git } from './git.js';
 import { personalClaudeExe, personalGhExe, personalUeRoot } from './personal.js';
@@ -20,6 +21,7 @@ function run(file: string, args: string[], timeoutMs = 20_000, env?: NodeJS.Proc
 export interface ToolPaths {
   claudeExe?: string;
   ghExe?: string;
+  codexExe?: string;
 }
 
 export function findTools(): ToolPaths {
@@ -29,7 +31,13 @@ export function findTools(): ToolPaths {
   } catch {
     claudeExe = undefined;
   }
-  return { claudeExe, ghExe: resolveGh() ?? undefined };
+  let codexExe: string | undefined;
+  try {
+    codexExe = resolveCodexExe();
+  } catch {
+    codexExe = undefined;
+  }
+  return { claudeExe, ghExe: resolveGh() ?? undefined, codexExe };
 }
 
 /** 이 PC에서 앱을 쓸 수 있는지 점검한다. repoRoot가 있으면 저장소 관련 항목도 본다. */
