@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FONT_LIMITS, type CheckResult, type CodexFinding, type RunOutcome, type SectionId, type ThemeChoice, type ViewState, type WpPrState } from '../shared/types.js';
@@ -28,15 +29,17 @@ export interface SessionRecord {
   review?: CodexReviewRecord;
 }
 
-/** Codex 자동 검토 한 번. 실행(run)·작업 트리 지문·CT 계약이 같으면 다시 시작하지 않는다. */
+/** Codex 자동 검토 한 번. 실행(run)·작업 트리 지문·CT 계약이 같은 요청을 이미 보냈으면 다시 시작하지 않는다. */
 export interface CodexReviewRecord {
   id: string;
   /** 검토한 변경을 남긴 Claude 실행 횟수 (SessionRecord.runs) */
   run: number;
   fingerprint: string;
   contract: string;
-  /** running인데 앱이 검토 중이 아니면 도중에 앱이 꺼진 것이다. */
-  status: 'running' | 'done' | 'error' | 'cancelled';
+  /** Codex에 요청을 보내지 않고 끝났거나 아직 보내기 전. 같은 내용을 다시 검증하면 검토할 수 있다. */
+  unsent?: boolean;
+  /** running인데 앱이 검토 중이 아니면 도중에 앱이 꺼진 것이다. skipped는 요청을 보내지 않고 멈춘 것 (이유는 error). */
+  status: 'running' | 'done' | 'error' | 'cancelled' | 'skipped';
   startedAt: string;
   finishedAt?: string;
   error?: string;
@@ -445,7 +448,12 @@ export class LocalStore {
       if (fs.statSync(file).mtimeMs >= this.loadedAt) return 'taken';
       if (fs.readFileSync(file, 'utf8')) return 'done';
     }
-    // 오래된 기록은 더 필요 없다.
+    this.pruneClaims(dir);
+    return 'mine';
+  }
+
+  /** 오래된 기록은 더 필요 없다. */
+  private pruneClaims(dir: string) {
     for (const f of fs.readdirSync(dir)) {
       const p = path.join(dir, f);
       try {
@@ -454,7 +462,32 @@ export class LocalStore {
         /* 다른 프로세스가 먼저 지웠으면 무시 */
       }
     }
-    return 'mine';
+  }
+
+  private reviewClaim(key: string[]): string {
+    return path.join(this.dir, 'claims', `review-${crypto.createHash('sha1').update(JSON.stringify(key)).digest('hex')}`);
+  }
+
+  /** 같은 검토 요청을 이 앱이나 다른 앱 프로세스가 이미 보냈는지 */
+  reviewClaimed(key: string[]): boolean {
+    return fs.existsSync(this.reviewClaim(key));
+  }
+
+  /**
+   * Codex 검토 요청을 보낼 권한. 같은 로컬 상태를 쓰는 앱 중 먼저 파일을 만든 하나만 true를 받는다.
+   * 보내기 바로 앞에서만 부르고 돌려주지 않으므로, 파일이 있으면 요청이 나간 것이다.
+   */
+  claimReview(key: string[]): boolean {
+    const file = this.reviewClaim(key);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    try {
+      fs.writeFileSync(file, '', { flag: 'wx' });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw e;
+    }
+    this.pruneClaims(path.dirname(file));
+    return true;
   }
 
   /** 가져온 예약의 해제를 저장했음을 남긴다. 저장이 실패해 예약이 다시 읽혀도 두 번 실행하지 않는다. */

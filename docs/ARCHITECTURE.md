@@ -48,7 +48,7 @@ Workflow Manager는 Electron, TypeScript, React, Vite, YAML로 구성하며 Git 
 | Stacked 관계·Rebase 보호·PR 연결 | `%APPDATA%\workflow-manager\state.json` |
 | Claude 세션·검증 결과·화면 설정 | `%APPDATA%\workflow-manager\` |
 | 한도 초기화 재개 예약 | `state.json` 세션 기록의 `wait` (재개 시각, 브랜치·HEAD, 작업 트리 지문, 실행 설정) |
-| Codex 코드 검토 | `state.json` 세션 기록의 `review` (실행 횟수, 작업 트리 지문, CT 계약, 결과). CT를 Commit하면 세션 기록과 함께 지운다 |
+| Codex 코드 검토 | `state.json` 세션 기록의 `review` (실행 횟수, 작업 트리 지문, CT 계약, 결과). CT를 Commit하면 세션 기록과 함께 지운다. 요청을 보낼 권한은 `claims\review-<해시>` 파일을 먼저 만든 앱 하나만 가진다 |
 | WP 설계 초안 | `%APPDATA%\workflow-manager\drafts\<id>.json` (대화, 스레드 ID, WP 파일 내용). 등록 전까지 유일한 원본 |
 | 작업 대화 | `%APPDATA%\workflow-manager\logs\<WP>_<CT>_<세션>.ndjson` (`state.json`에는 저장하지 않음) |
 | 검토한 내용 | `ChangesView.fingerprint`. 확인 체크와 Commit 요청이 이 값에 묶임 |

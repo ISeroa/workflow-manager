@@ -190,6 +190,10 @@ export interface TurnRequest {
   schema: Obj;
   signal: AbortSignal;
   onThread: (threadId: string, lost: boolean) => void;
+  /** 스레드까지 준비한 뒤 요청을 보내도 되는지 다시 확인한다. 던지면 turn/start를 보내지 않는다. */
+  ready?: () => Promise<void>;
+  /** 요청을 보내기 바로 앞에서 동기로 부른다. 여기서 돌아오면 요청이 나간 것으로 본다. 던지면 보내지 않는다. */
+  claim?: () => void;
   /** 지금까지 받은 응답 원문 */
   onText: (text: string) => void;
   onActivity: (label: string) => void;
@@ -353,6 +357,11 @@ export class CodexClient {
     const thread = await this.openThread(s, o, config, model);
     o.onThread(thread.id, thread.lost);
     stop();
+    await o.ready?.();
+    stop();
+    if (s.closed) throw new Error('Codex 연결이 끊겼어요.');
+    // 아래에서 turn/start를 쓸 때까지 비동기 작업을 넣지 않는다.
+    o.claim?.();
 
     const idleMs = Number(process.env.WF_CODEX_IDLE_MS ?? 10 * 60_000);
     return new Promise<string>((resolve, reject) => {

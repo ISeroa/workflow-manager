@@ -4,6 +4,7 @@
 //   log.ndjson: 받은 메시지, threads.json: 저장된 스레드, auth: 'logged-out'이면 미로그인
 //   next.json: 다음 turn 한 번의 동작 { mode, plan } — mode: ask | plan | stale | no-start | hang | ignore-interrupt | crash | fail | bad-model | garbage | writable
 //   review.json: 코드 검토 요청의 응답 { summary, findings } (없으면 발견 사항 없음), review-hold: 이 파일이 있는 동안 검토 응답을 미룬다
+//   thread-hold: 이 파일이 있는 동안 thread/start 응답을 미룬다
 //   model: Codex 설정의 모델, models: 쓸 수 있는 모델 (쉼표 구분, 'error'면 목록 조회 실패)
 // next.json이 없으면 요청에 "초안"이 있을 때 plan, 아니면 질문만 돌려준다.
 const fs = require('node:fs');
@@ -136,10 +137,11 @@ function open(id, p) {
   return { thread: { id }, model: 'fake', cwd: p.cwd, approvalPolicy: p.approvalPolicy, sandbox: writable ? { type: 'workspaceWrite', networkAccess: true } : { type: p.sandbox === 'read-only' ? 'readOnly' : p.sandbox, networkAccess: false } };
 }
 
-readline.createInterface({ input: process.stdin }).on('line', (line) => {
+readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   const m = JSON.parse(line);
   fs.appendFileSync(f('log.ndjson'), line + '\n');
   if (m.id === undefined || !m.method) return;
+  while (m.method === 'thread/start' && fs.existsSync(f('thread-hold'))) await sleep(30);
   if (m.method === 'turn/start') return void turn(m.id, m.params);
   try {
     out({ id: m.id, result: handlers[m.method](m.params) });

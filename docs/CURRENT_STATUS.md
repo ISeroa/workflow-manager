@@ -64,6 +64,8 @@ Codex 설계 기준 전달, 모델 사전 확인, 진행 표시 수정 후 실�
 
 CT별 Codex 자동 검토 추가 후 실행 (2026-12-30): `typecheck` 통과, `e2e:review` 49/49, `smoke:review` 14/14, `e2e:resume` 59/59, `e2e:codex` 109/109, `e2e:retry` 31/31, `e2e:guide` 74/74, `e2e:isolation` 13/13, `e2e:followup` 44/44, `e2e:prtitle` 20/20, `e2e:complete` 28/28, `e2e:rebase` 74/74, `e2e:stack` 83/83, `smoke:resume` 12/12, `smoke:design` 16/16, `smoke:ui` 15/15, `smoke:guide` 28/28, `smoke:followup` 29/29, `smoke:stack` 9/9, `smoke:recovery` 8/8, `smoke:rebase` 17/17, `smoke:view` 63/63, `smoke:complete` 13/13, `smoke:prtitle` 7/7, `smoke:settings` 14/14, `smoke:doctor` 11/11.
 
+Codex 검토 요청 직전 재확인과 앱 여러 개의 중복 요청 방지 추가 후 실행 (2026-12-30): `typecheck` 통과, `e2e:review` 72/72, `e2e:resume` 59/59 (재실행), `e2e:codex` 109/109, `e2e:retry` 31/31, `e2e:guide` 74/74, `e2e:isolation` 13/13, `e2e:followup` 44/44, `e2e:complete` 28/28, `smoke:review` 14/14, `smoke:resume` 12/12, `smoke:design` 16/16, `smoke:followup` 29/29. `e2e:resume`은 다른 테스트와 함께 돌 때 `race2`의 테스트 저장소를 다시 만드는 명령이 한 번 실패했다. 원인은 확인하지 못했고, 단독으로 `race2` 3회와 전체를 다시 돌려 통과했다. 나머지 e2e·smoke는 다시 실행하지 않았다.
+
 전체 회귀 뒤 fake Claude `EFTYPE` 제거를 적용했고 `typecheck`, `e2e:isolation`, `smoke:doctor`를 다시 통과했다.
 
 ## 남은 결정과 한계

@@ -68,6 +68,12 @@ export class UserError extends Error {}
 /** 잠시 뒤 다시 하면 될 수 있는 오류. 자동 재개는 예약을 끝내지 않고 미룬다. */
 class RetryableError extends UserError {}
 
+/** Codex에 검토 요청을 보내지 않고 멈춤. 검토 실패와 구분해 이유만 보여 준다. */
+class ReviewSkipped extends Error {}
+const CODEX_AGAIN = '검증을 다시 실행해 통과하면 검토해요.';
+const CODEX_STALE = `검증을 통과한 뒤 파일·브랜치·작업 정의가 바뀌어 Codex에 요청하지 않았어요. ${CODEX_AGAIN}`;
+const CODEX_TAKEN = '다른 앱 창에서 이 변경의 검토를 이미 요청해 여기서는 요청하지 않았어요. 결과는 그 창에서 확인하세요.';
+
 const MAX_DIFF_CHARS = 200_000;
 const PROJECT_FILE = '.workflow/project.yaml';
 const FAILURE_LOG_LINES = 80;
@@ -150,7 +156,7 @@ export class WorkflowService extends EventEmitter {
   private logClosed: Promise<void> = Promise.resolve();
   private verifying?: { wp: string; scope: string; run: VerifyRun };
   /** 진행 중인 Codex 코드 검토. 읽기만 하므로 다른 작업을 막지 않는다. */
-  private reviewing?: { root: string; wp: string; ct: string; id: string; abort: AbortController; actId?: number };
+  private reviewing?: { root: string; wp: string; ct: string; id: string; abort: AbortController; actId?: number; sent?: boolean };
   private claudeExe?: string;
   private claudeError?: string;
 
@@ -1589,7 +1595,8 @@ export class WorkflowService extends EventEmitter {
   private stopReview(why: string) {
     const r = this.reviewing;
     if (!r) return;
-    this.endReview(r, { status: 'cancelled', error: why });
+    // 요청을 보내기 전이면 검토한 것으로 치지 않는다.
+    this.endReview(r, r.sent ? { status: 'cancelled', error: why } : { status: 'skipped', error: `${why} ${CODEX_AGAIN}` });
     r.abort.abort();
   }
 
@@ -1599,33 +1606,29 @@ export class WorkflowService extends EventEmitter {
   }
 
   /**
-   * 자동 검증이 통과한 직후 부른다. 선택한 실행이고 Claude가 정상 종료했으며, 같은 실행·같은 내용을 아직 검토하지 않았을 때만 시작한다.
+   * 자동 검증이 통과한 직후 부른다. 선택한 실행이고 Claude가 정상 종료했으며, 같은 실행·같은 내용의 요청을 아직 보내지 않았을 때만 시작한다.
+   * 요청을 보내기 직전에 대상과 검증 결과가 그대로인지 다시 확인하고, 여러 앱이 겹치면 하나만 보낸다.
    * 결과를 보여 주기만 한다. 실패해도 변경과 검증 결과는 건드리지 않는다.
    */
   private async autoReview(root: string, wp: string, ct: string, fingerprint: string): Promise<void> {
     const rec = this.store.getSession(root, wp, ct);
     if (!rec?.codexReview || rec.lastOutcome !== 'success' || this.disposed) return;
     const prev = rec.review;
-    let found = this.find(wp, ct);
+    const found = this.find(wp, ct);
     const contract = this.reviewContract(root, found.pkg, found.task);
-    if (prev && prev.run === rec.runs && prev.fingerprint === fingerprint && prev.contract === contract) return;
+    if (prev && prev.run === rec.runs && prev.fingerprint === fingerprint && prev.contract === contract && (!prev.unsent || this.reviewing?.id === prev.id)) return;
     this.stopReview('새 내용을 검토하려고 중단했어요.');
     const r: NonNullable<WorkflowService['reviewing']> = { root, wp, ct, id: crypto.randomUUID(), abort: new AbortController() };
+    const key = [repoKey(root), wp, ct, rec.sessionId, String(rec.runs), fingerprint, contract];
     this.reviewing = r;
     // 여기까지 비동기 작업이 없어 같은 내용의 검토가 겹쳐 시작되지 않는다.
-    this.store.setSession(root, wp, ct, { ...rec, review: { id: r.id, run: rec.runs, fingerprint, contract, status: 'running', startedAt: new Date().toISOString() } });
+    this.store.setSession(root, wp, ct, { ...rec, review: { id: r.id, run: rec.runs, fingerprint, contract, unsent: true, status: 'running', startedAt: new Date().toISOString() } });
     r.actId = this.beginActivity({ kind: 'review', label: 'Codex 코드 검토 중', wp, target: ct, cancellable: true });
     try {
       const { view } = await this.review(wp, ct);
       if (this.reviewing !== r) return;
-      found = this.find(wp, ct);
-      const ok = view.fingerprint === fingerprint && view.verify.passed && view.files.length > 0 && view.branch === rec.branch && view.head === rec.startHead && this.reviewContract(root, found.pkg, found.task) === contract;
-      if (!ok) {
-        // 시작하기 전에 조건이 달라졌다. 기록을 되돌려 화면이 지금 상태에 맞는 이유를 보여 주게 한다.
-        const cur = this.store.getSession(root, wp, ct);
-        if (cur?.review?.id === r.id) this.store.setSession(root, wp, ct, { ...cur, review: prev });
-        return this.endReview(r, {});
-      }
+      if (this.store.reviewClaimed(key)) throw new ReviewSkipped(CODEX_TAKEN);
+      if (view.fingerprint !== fingerprint || !view.files.length) throw new ReviewSkipped(CODEX_STALE);
       const input = buildReviewInput(found.pkg, found.task, this.allowFor(root, found.pkg, found.task), view.files, view.verify);
       const raw = await this.design.codex.turn({
         cwd: root,
@@ -1634,6 +1637,26 @@ export class WorkflowService extends EventEmitter {
         schema: REVIEW_SCHEMA,
         signal: r.abort.signal,
         onThread: () => {},
+        ready: async () => {
+          const branch = await currentBranch(root);
+          const tree = await treeState(root);
+          if (this.reviewing !== r) return; // 중단한 요청은 보내지 않는다
+          let same = branch === rec.branch && tree.head === rec.startHead && tree.fingerprint === fingerprint;
+          try {
+            this.reload();
+            const now = this.find(wp, ct);
+            same &&= this.reviewContract(root, now.pkg, now.task) === contract && (await this.verifyView(wp, ct, tree.fingerprint)).passed;
+          } catch {
+            same = false; // 작업 정의를 읽을 수 없게 바뀌었다
+          }
+          if (!same) throw new ReviewSkipped(CODEX_STALE);
+        },
+        claim: () => {
+          if (!this.store.claimReview(key)) throw new ReviewSkipped(CODEX_TAKEN);
+          r.sent = true;
+          const cur = this.store.getSession(root, wp, ct);
+          if (cur?.review?.id === r.id) this.store.setSession(root, wp, ct, { ...cur, review: { ...cur.review, unsent: undefined } });
+        },
         onText: () => this.touchActivity(r.actId!),
         onActivity: (label) => {
           const a = this.acts.get(r.actId!);
@@ -1644,14 +1667,16 @@ export class WorkflowService extends EventEmitter {
       const binaries = view.files.filter((f) => f.binary).map((f) => f.path);
       this.endReview(r, { status: 'done', ...parseReview(root, raw), binaries: binaries.length ? binaries : undefined });
     } catch (e) {
-      this.endReview(r, { status: 'error', error: (e as Error).message });
+      const error = (e as Error).message;
+      if (e instanceof ReviewSkipped) this.endReview(r, { status: 'skipped', error });
+      else this.endReview(r, { status: 'error', error: r.sent ? error : `${error} ${CODEX_AGAIN}` });
     }
   }
 
   /** 검토 화면에 보여 줄 Codex 검토 상태. 시작하지 않은 이유는 저장하지 않고 지금 상태에서 구한다. */
   private codexReviewView(root: string, pkg: PackageDef, task: TaskDef, rec: SessionRecord | undefined, verify: VerifyView, tree: TreeState): CodexReviewView | undefined {
     const v = rec?.review;
-    if (v) {
+    if (v && v.status !== 'skipped') {
       const fresh = v.fingerprint === tree.fingerprint && v.contract === this.reviewContract(root, pkg, task);
       const at = v.finishedAt ?? v.startedAt;
       if (v.status === 'running' && this.reviewing?.id !== v.id) return { status: 'error', fresh, reason: '검토를 마치기 전에 앱이 꺼졌어요.', at };
@@ -1665,8 +1690,9 @@ export class WorkflowService extends EventEmitter {
     if (!tree.entries.length) return because('변경이 없어 검토하지 않았어요.');
     if (this.verifying?.wp === pkg.id && this.verifying.scope === task.id) return because('자동 검증을 통과하면 검토해요.', 'waiting');
     if (!verify.results) return because('자동 검증이 끝나지 않아(시작 실패·취소·미실행) 검토하지 않았어요.');
-    if (!verify.fresh) return because('자동 검증 결과가 지금 내용의 것이 아니어서 검토하지 않았어요.');
+    if (!verify.fresh) return because('자동 검증 결과가 지금 내용의 것이 아니어서 검토하지 않았어요. 검증을 다시 실행해 통과하면 검토해요.');
     if (!verify.passed) return because('자동 검증을 통과하지 못해 검토하지 않았어요.');
+    if (v?.error) return because(v.error); // 검증은 유효한데 요청을 보내지 않은 이유
     return because('자동 검증은 통과했지만 검토를 시작하지 못했어요. 검증을 다시 실행하면 검토해요.');
   }
 

@@ -30,6 +30,7 @@ const codexFile = (n: string) => path.join(codexDir, n);
 const put = (n: string, o: unknown) => fs.writeFileSync(codexFile(n), typeof o === 'string' ? o : JSON.stringify(o));
 const drop = (n: string) => fs.rmSync(codexFile(n), { force: true });
 const log = () => (fs.existsSync(codexFile('log.ndjson')) ? fs.readFileSync(codexFile('log.ndjson'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+const opened = () => log().filter((m) => m.method === 'thread/start').length;
 const turns = () => log().filter((m) => m.method === 'turn/start');
 const claudeRuns = () => (fs.existsSync(promptLog) ? fs.readFileSync(promptLog, 'utf8').trim().split('\n').length : 0);
 const FINDING = { severity: 'high', file: 'src/math.ts', line: 6, title: 'sub가 음수를 확인하지 않아요', evidence: 'sub(1, 2)는 -1을 반환해요.' };
@@ -45,7 +46,7 @@ function open() {
 async function fresh(edit?: (ctFile: string) => void) {
   execFileSync('node', [path.join(projectRoot, 'scripts', 'make-test-repo.mjs'), repo, '--force'], { stdio: 'ignore' });
   edit?.(path.join(repo, '.workflow', 'changes', WP, 'tasks', `${CT}.yaml`));
-  for (const n of ['next.json', 'review.json', 'review-hold', 'log.ndjson', 'auth']) drop(n);
+  for (const n of ['next.json', 'review.json', 'review-hold', 'thread-hold', 'log.ndjson', 'auth']) drop(n);
   for (const x of [limitFile, brokenFile, promptLog]) fs.rmSync(x, { force: true });
   storeDir = path.join(tmp, `store-${++seq}`);
   verifies = 0;
@@ -233,6 +234,109 @@ const parts: Record<string, () => Promise<void>> = {
     await svc.commit(WP, CT, { reviewed: c.fingerprint, subject: '', approveOutOfScope: false, approveProtected: false, ackBinary: false, manualChecked: c.verify.items.filter((i) => i.kind === 'manual').map((i) => i.name) });
     check('검토 중에도 Commit할 수 있고 검토는 끝남', !rec() && !reviewing());
     svc.dispose();
+  },
+
+  // thread/start 응답을 기다리는 사이 검토 대상이 달라지면 turn/start를 보내지 않는다.
+  async before() {
+    const y = path.join(repo, '.workflow', 'changes', WP, 'tasks', `${CT}.yaml`);
+    const cases: [string, () => void][] = [
+      ['파일', () => edit('// 요청 전 변경\n')],
+      ['CT 계약', () => fs.writeFileSync(y, fs.readFileSync(y, 'utf8').replace('"HI!"를', '"HI!!"를'))],
+    ];
+    for (const [name, change] of cases) {
+      await fresh();
+      put('thread-hold', '');
+      await svc.start(WP, CT, { codexReview: true });
+      check(`${name}: 검증 통과 뒤 스레드 준비 중`, (await until(() => opened() === 1)) && svc.store.getVerify(repo, WP, CT)!.results.every((r) => r.outcome === 'passed') && turns().length === 0);
+      const before = JSON.stringify(svc.store.getVerify(repo, WP, CT));
+      change();
+      check(`${name}: 바꾸면 검증 결과가 무효`, !(await svc.changes(WP, CT)).verify.passed);
+      drop('thread-hold');
+      await until(() => !reviewing());
+      await sleep(400);
+      const v = await svc.changes(WP, CT);
+      check(`${name}: turn/start 0회, 다시 검증하라는 이유 표시`, turns().length === 0 && v.codexReview?.status === 'skipped' && /다시 실행/.test(v.codexReview.reason ?? '') && !v.codexReview.findings, `${turns().length}회 · ${v.codexReview?.status} · ${v.codexReview?.reason}`);
+      check(`${name}: 변경·검증 기록·로그 보존`, JSON.stringify(svc.store.getVerify(repo, WP, CT)) === before && fs.existsSync(v.verify.logFile!) && v.files.some((f) => f.path === 'src/strings.ts') && (await svc.conversation(WP, CT)).length === 1);
+      await svc.verify(WP, CT);
+      await verified(2);
+      await until(() => turns().length > 0, 5000);
+      await until(() => !reviewing());
+      const after = (await cr())!;
+      check(`${name}: 다시 검증해 통과하면 바뀐 내용을 1회 검토`, turns().length === 1 && after.status === 'done' && after.fresh && turns()[0].params.input[0].text.includes(name === '파일' ? '요청 전 변경' : 'HI!!'), `${turns().length}회 · ${after.status}`);
+      svc.dispose();
+    }
+
+    // 요청 전에 취소하거나 요청 전 오류로 끝나면 같은 내용의 재검증을 막지 않는다.
+    await fresh();
+    put('thread-hold', '');
+    await svc.start(WP, CT, { codexReview: true });
+    await until(() => opened() === 1);
+    svc.cancelCodexReview();
+    drop('thread-hold');
+    check('요청 전 취소: 보내지 않음', (await noTurn()) && (await cr())?.status === 'skipped' && /취소/.test((await cr())!.reason!));
+    put('auth', 'logged-out');
+    await svc.verify(WP, CT);
+    await verified(2);
+    await until(() => rec()?.review?.status === 'error');
+    check('요청 전 로그인 오류: 실패로 표시', (await cr())?.status === 'error' && turns().length === 0);
+    drop('auth');
+    await svc.verify(WP, CT);
+    await verified(3);
+    await until(() => turns().length > 0, 5000);
+    await until(() => !reviewing());
+    check('같은 내용을 다시 검증하면 1회 검토', turns().length === 1 && (await cr())?.status === 'done');
+    svc.dispose();
+  },
+
+  // 같은 로컬 상태를 읽은 앱 두 개가 같은 세션·같은 변경을 각각 검증한다.
+  async twins() {
+    for (const [name, hold] of [['동시에 준비', 'thread-hold'], ['한쪽이 검토하는 중', 'review-hold']] as const) {
+      // 검증이 한 번 실패한 상태에서 두 번째 앱을 켜, 두 앱 모두 아직 검토하지 않은 같은 실행을 읽게 한다.
+      let ok = '';
+      await fresh((y) => {
+        ok = path.join(tmp, `ok-${hold}`);
+        const s = fs.readFileSync(y, 'utf8').replace('run: node scripts/check.mjs ct001', `run: node -e "process.exit(require('fs').existsSync('${ok.replace(/\\/g, '/')}')?0:1)"`);
+        fs.writeFileSync(y, s);
+      });
+      await svc.start(WP, CT, { codexReview: true });
+      await verified();
+      const a = svc;
+      const b = new WorkflowService(new LocalStore(storeDir));
+      await b.openRepo(repo);
+      fs.writeFileSync(ok, '');
+      put(hold, '');
+      const pass = (s: WorkflowService) => s.store.getVerify(repo, WP, CT)?.results.every((r) => r.outcome === 'passed') === true;
+      const same = a.store.getSession(repo, WP, CT)!.sessionId === b.store.getSession(repo, WP, CT)!.sessionId;
+      if (hold === 'thread-hold') {
+        await Promise.all([a.verify(WP, CT), b.verify(WP, CT)]);
+        await until(() => pass(a) && pass(b) && opened() === 2);
+      } else {
+        await a.verify(WP, CT);
+        await until(() => turns().length === 1);
+        await b.verify(WP, CT);
+        await until(() => pass(b));
+        await sleep(800);
+      }
+      const [va, vb] = [await a.changes(WP, CT), await b.changes(WP, CT)];
+      check(`${name}: 두 앱의 검증이 같은 세션·변경에서 모두 통과`, same && va.verify.passed && vb.verify.passed && va.fingerprint === vb.fingerprint);
+      drop(hold);
+      await until(() => [a, b].every((s) => !s.activities.some((x) => x.kind === 'review')));
+      await sleep(400);
+      check(`${name}: 두 앱을 합쳐 turn/start 1회`, turns().length === 1, `${turns().length}회`);
+      const views = [(await a.changes(WP, CT)).codexReview, (await b.changes(WP, CT)).codexReview];
+      check(`${name}: 한쪽은 결과, 다른 쪽은 이유 표시`, views.filter((v) => v?.status === 'done').length === 1 && views.some((v) => v?.status === 'skipped' && /다른 앱 창/.test(v.reason ?? '')), JSON.stringify(views));
+      await b.verify(WP, CT);
+      await until(() => !b.activities.length);
+      await sleep(600);
+      check(`${name}: 다시 검증해도 추가 요청 없음`, turns().length === 1);
+      edit('// 새 변경\n');
+      await b.verify(WP, CT);
+      await until(() => turns().length === 2);
+      await until(() => !b.activities.length);
+      check(`${name}: 새 변경은 새로 검토`, turns().length === 2 && (await b.changes(WP, CT)).codexReview?.status === 'done');
+      b.dispose();
+      a.dispose();
+    }
   },
 
   async error() {
