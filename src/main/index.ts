@@ -19,6 +19,7 @@ import { runGuideSmoke } from './smoke-guide.js';
 import { runFollowupSmoke } from './smoke-followup.js';
 import { runDesignSmoke } from './smoke-design.js';
 import { runResumeSmoke } from './smoke-resume.js';
+import { runReviewSmoke } from './smoke-review.js';
 
 // 스모크 테스트로 켜졌으면 테스트 모드: 실제(유료) Claude·로그인을 쓰지 않는다 (WF_CLAUDE_EXE에 fake가 없으면 실패).
 if (process.argv.some((a) => a.startsWith('--smoke'))) {
@@ -43,7 +44,7 @@ async function wrap<T>(fn: () => Promise<T> | T): Promise<IpcResult<T>> {
 /** 별도 창(읽기 전용)에서도 부를 수 있는 조회 전용 호출. 나머지 변경 조작은 본창에서만 받는다. */
 const VIEWER_ALLOWED = new Set(['wf:snapshot', 'wf:changes', 'wf:runLog', 'wf:settings']);
 
-const asRunOptions = (o: unknown): RunOptions => ({ autoResume: (o as RunOptions | undefined)?.autoResume === true });
+const asRunOptions = (o: unknown): RunOptions => ({ autoResume: (o as RunOptions | undefined)?.autoResume === true, codexReview: (o as RunOptions | undefined)?.codexReview === true });
 
 const asMode = (m: unknown): RebaseMode => (m === 'parent' || m === 'target' ? m : 'base');
 
@@ -135,6 +136,7 @@ function registerIpc() {
   handle('wf:changes', (_e, wp: string, ct: string) => wrap(() => service.changes(wp, ct)));
   handle('wf:verify', (_e, wp: string, scope: string) => wrap(async () => (await service.verify(wp, scope), null)));
   handle('wf:cancelVerify', () => wrap(() => (service.cancelVerify(), null)));
+  handle('wf:cancelCodexReview', () => wrap(() => (service.cancelCodexReview(), null)));
   handle('wf:commit', (_e, wp: string, ct: string, req: CommitRequest) => wrap(() => service.commit(wp, ct, req)));
   handle('wf:fetch', () => wrap(async () => (await service.fetch(), null)));
   handle('wf:push', (_e, wp: string) => wrap(() => service.push(wp)));
@@ -309,7 +311,7 @@ function createWindow() {
 
 /**
  * 본창 종료 정책: 실행 중인 작업을 조용히 잃지 않는다.
- * - Claude·검증: 확인을 받고, 종료를 고르면 중단한 뒤 닫는다 (기록·로그는 남는다).
+ * - Claude·검증·Codex 검토: 확인을 받고, 종료를 고르면 중단한 뒤 닫는다 (기록·로그는 남는다).
  * - Commit·Push 등 Git 작업: 도중에 끊으면 저장소가 어중간해질 수 있어 끝날 때까지 닫지 않는다.
  */
 function confirmCloseWithWork(w: BrowserWindow): boolean {
@@ -340,6 +342,7 @@ function confirmCloseWithWork(w: BrowserWindow): boolean {
   try {
     if (acts.some((a) => a.kind === 'claude')) service.cancel();
     if (acts.some((a) => a.kind === 'verify')) service.cancelVerify();
+    if (acts.some((a) => a.kind === 'review')) service.cancelCodexReview();
   } catch {
     /* 이미 끝났으면 무시 */
   }
@@ -380,6 +383,7 @@ app.whenReady().then(async () => {
   if (process.argv.includes('--smoke-guide')) runGuideSmoke(win!, service);
   if (process.argv.includes('--smoke-followup')) runFollowupSmoke(win!, service);
   if (process.argv.includes('--smoke-resume')) runResumeSmoke(win!, service);
+  if (process.argv.includes('--smoke-review')) runReviewSmoke(win!, service);
   if (process.argv.includes('--smoke-design')) runDesignSmoke(win!, service);
 });
 

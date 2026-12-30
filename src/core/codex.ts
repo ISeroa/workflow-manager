@@ -31,7 +31,7 @@ export function resolveCodexExe(): string {
   throw new Error('Codex CLI를 찾지 못했어요. Codex CLI를 설치하거나 WF_CODEX_EXE 환경 변수를 설정하세요.');
 }
 
-/** 읽기 전용 설계 세션의 조건. thread와 turn 양쪽에 매번 넘긴다. */
+/** 읽기 전용 세션의 조건. thread와 turn 양쪽에 매번 넘긴다. */
 const READ_ONLY = { type: 'readOnly', networkAccess: false } as const;
 
 /** 서버가 묻는 승인·입력 요청은 모두 거절한다 (approvalPolicy가 never여도 쓰기나 외부 동작으로 이어지지 않게). */
@@ -89,7 +89,7 @@ class CodexServer extends EventEmitter {
     }
     if (m.method && m.id !== undefined) {
       const answer = REFUSALS[m.method];
-      this.write(answer ? { id: m.id, result: answer } : { id: m.id, error: { code: -32601, message: '읽기 전용 설계 세션에서는 지원하지 않는 요청이에요.' } });
+      this.write(answer ? { id: m.id, result: answer } : { id: m.id, error: { code: -32601, message: '읽기 전용 세션에서는 지원하지 않는 요청이에요.' } });
       return;
     }
     if (m.method) return void this.emit('notification', m.method, m.params ?? {});
@@ -146,10 +146,10 @@ class CodexModelError extends Error {
 
 const ERROR_TEXT: Record<string, string> = {
   unauthorized: 'Codex 로그인이 만료됐어요. Codex에 다시 로그인하세요.',
-  usageLimitExceeded: 'Codex 사용량 한도에 걸렸어요. 한도가 초기화된 뒤 다시 보내세요.',
-  rateLimitExceeded: 'Codex 요청이 너무 잦아요. 잠시 뒤 다시 보내세요.',
-  contextWindowExceeded: '이 설계 대화가 너무 길어졌어요. 새 초안에서 이어가세요.',
-  serverOverloaded: 'Codex 서버가 혼잡해요. 잠시 뒤 다시 보내세요.',
+  usageLimitExceeded: 'Codex 사용량 한도에 걸렸어요. 한도가 초기화된 뒤 다시 시도하세요.',
+  rateLimitExceeded: 'Codex 요청이 너무 잦아요. 잠시 뒤 다시 시도하세요.',
+  contextWindowExceeded: 'Codex가 한 번에 볼 수 있는 분량을 넘었어요. 설계 대화였다면 새 초안에서 이어가세요.',
+  serverOverloaded: 'Codex 서버가 혼잡해요. 잠시 뒤 다시 시도하세요.',
 };
 
 function turnError(e: unknown): Error {
@@ -195,10 +195,10 @@ export interface TurnRequest {
   onActivity: (label: string) => void;
 }
 
-/** 설계용 Codex. 서버는 처음 필요할 때 켜고, 끊기면 다음 요청에서 다시 연결한다. */
+/** WP 설계와 CT 코드 검토가 함께 쓰는 읽기 전용 Codex. 서버는 처음 필요할 때 켜고, 끊기면 다음 요청에서 다시 연결한다. */
 export class CodexClient {
   private server?: Promise<CodexServer>;
-  /** 연결을 쓰고 있는 설계 요청과 상태 확인 수 */
+  /** 연결을 쓰고 있는 요청과 상태 확인 수 */
   private active = 0;
 
   private connect(): Promise<CodexServer> {
@@ -317,14 +317,14 @@ export class CodexClient {
     r ??= await s.request('thread/start', { ...common, serviceName: 'workflow_manager' });
     const sandbox = r.sandbox as { type?: string; networkAccess?: boolean } | undefined;
     if (sandbox?.type !== 'readOnly' || sandbox.networkAccess || r.approvalPolicy !== 'never') {
-      throw new Error('Codex를 읽기 전용으로 열지 못해 설계를 시작하지 않았어요. Codex 관리 설정을 확인하세요.');
+      throw new Error('Codex를 읽기 전용으로 열지 못해 요청을 시작하지 않았어요. Codex 관리 설정을 확인하세요.');
     }
     const id = (r.thread as { id: string }).id;
     s.threads.add(id);
     return { id, fresh, lost };
   }
 
-  /** 설계 요청 한 번. 마지막 응답 원문을 돌려준다. */
+  /** 요청 한 번. 마지막 응답 원문을 돌려준다. */
   async turn(o: TurnRequest): Promise<string> {
     this.active++;
     let badModel = false;
@@ -346,7 +346,7 @@ export class CodexClient {
     const s = await this.connect();
     stop();
     const acc = await s.request('account/read', { refreshToken: false });
-    if (!acc.account && acc.requiresOpenaiAuth !== false) throw new Error('Codex에 로그인되어 있지 않아요. Codex에 로그인한 뒤 다시 보내세요.');
+    if (!acc.account && acc.requiresOpenaiAuth !== false) throw new Error('Codex에 로그인되어 있지 않아요. Codex에 로그인한 뒤 다시 시도하세요.');
     const config = await this.config(s, o.cwd);
     const model = await this.usableModel(s, config, acc.account as { type?: string } | null);
     stop();
@@ -375,7 +375,7 @@ export class CodexClient {
       const touch = () => {
         clearTimeout(idle);
         idle = setTimeout(() => {
-          end(() => reject(new Error('Codex가 오랫동안 응답하지 않아 연결을 끊었어요. 다시 보내세요.')));
+          end(() => reject(new Error('Codex가 오랫동안 응답하지 않아 연결을 끊었어요. 다시 시도하세요.')));
           s.kill();
         }, idleMs);
       };

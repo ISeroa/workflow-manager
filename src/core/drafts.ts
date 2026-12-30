@@ -33,10 +33,10 @@ export interface Plan {
 }
 
 type Schema = Record<string, unknown>;
-const str: Schema = { type: 'string' };
-const nullable = (t: string): Schema => ({ type: [t, 'null'] });
-const list = (items: Schema): Schema => ({ type: 'array', items });
-const obj = (properties: Record<string, Schema>): Schema => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
+export const str: Schema = { type: 'string' };
+export const nullable = (t: string): Schema => ({ type: [t, 'null'] });
+export const list = (items: Schema): Schema => ({ type: 'array', items });
+export const obj = (properties: Record<string, Schema>): Schema => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
 const verify = list(obj({ kind: { type: 'string', enum: ['use', 'manual'] }, name: nullable('string'), value: str }));
 
 /** 설계 응답 형식. message를 먼저 두어 스트리밍 중에도 대화 내용을 보여 준다. */

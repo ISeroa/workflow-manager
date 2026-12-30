@@ -26,6 +26,8 @@
     "e2e:isolation": "npm run build:main && node out/build/scripts/e2e-isolation.js",
     "e2e:resume": "npm run build:main && node out/build/scripts/e2e-resume.js",
     "e2e:codex": "npm run build:main && node out/build/scripts/e2e-codex.js",
+    "e2e:review": "npm run build:main && node out/build/scripts/e2e-review.js",
+    "smoke:review": "npm run build && node scripts/smoke-review.mjs",
     "smoke:design": "npm run build && node scripts/smoke-design.mjs",
     "smoke:resume": "npm run build && node scripts/smoke-resume.mjs",
     "smoke:rebase": "npm run build && node scripts/smoke-rebase.mjs",

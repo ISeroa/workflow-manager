@@ -21,6 +21,7 @@
 | Claude 인증 실패·새 세션 재실행 | `e2e:retry` |  |
 | 추가 작업·작업 대화·외부 변경 동기화·Commit 지문 | `e2e:followup` | `smoke:followup` |
 | 한도 초기화 후 자동 재개·검증 결과 | `e2e:resume` | `smoke:resume` |
+| CT별 Codex 자동 검토 | `e2e:review` | `smoke:review` |
 | Codex 설계·초안 검사·새 브랜치 등록 | `e2e:codex` | `smoke:design` |
 | 설정 저장·복원 |  | `smoke:settings` |
 | 배지·Viewer·브랜치 변경 |  | `smoke:view` |
@@ -34,7 +35,7 @@
 
 `smoke:ui`를 포함한 일반 자동 테스트는 `WF_TEST=1`과 `scripts/fake-claude.js`를 사용하며, fake 설정이 없으면 실제 Claude로 넘어가지 않고 실패한다.
 
-설계 테스트는 `WF_CODEX_EXE`에 지정한 `scripts/fake-codex.js`를 쓴다. `WF_TEST=1`에서는 `.js` 대체 실행 파일이 아니면 실제 Codex로 넘어가지 않고 실패한다. 실제 Codex 모델을 부르는 자동 테스트는 없다.
+설계와 코드 검토 테스트는 `WF_CODEX_EXE`에 지정한 `scripts/fake-codex.js`를 쓴다. `WF_TEST=1`에서는 `.js` 대체 실행 파일이 아니면 실제 Codex로 넘어가지 않고 실패한다. 실제 Codex 모델을 부르는 자동 테스트는 없다.
 
 다음 명령만 실제 Claude를 사용하는 실환경 E2E다.
 

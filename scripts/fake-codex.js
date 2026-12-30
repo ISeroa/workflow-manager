@@ -3,6 +3,7 @@
 // FAKE_CODEX_DIR 아래 파일로 동작을 바꾸고 기록한다:
 //   log.ndjson: 받은 메시지, threads.json: 저장된 스레드, auth: 'logged-out'이면 미로그인
 //   next.json: 다음 turn 한 번의 동작 { mode, plan } — mode: ask | plan | stale | no-start | hang | ignore-interrupt | crash | fail | bad-model | garbage | writable
+//   review.json: 코드 검토 요청의 응답 { summary, findings } (없으면 발견 사항 없음), review-hold: 이 파일이 있는 동안 검토 응답을 미룬다
 //   model: Codex 설정의 모델, models: 쓸 수 있는 모델 (쉼표 구분, 'error'면 목록 조회 실패)
 // next.json이 없으면 요청에 "초안"이 있을 때 plan, 아니면 질문만 돌려준다.
 const fs = require('node:fs');
@@ -92,8 +93,10 @@ async function turn(id, p) {
     // 실제 서버가 준 형식 (JSON 원문이 message에 들어 있음)
     return finish('failed', { message: JSON.stringify({ type: 'error', status: 400, error: { type: 'invalid_request_error', message: "The 'fake-2' model is not supported when using Codex with a ChatGPT account.", code: 'model_not_found' } }), codexErrorInfo: 'other', additionalDetails: null });
   }
+  const review = p.outputSchema?.properties?.findings;
+  while (review && fs.existsSync(f('review-hold')) && active?.id === t.id) await sleep(30);
   const answer =
-    mode === 'garbage' ? '형식이 다른 응답이에요.' : JSON.stringify({ message: mode === 'plan' ? '요청대로 WP 계획을 정리했어요. "미리 보기"를 확인하세요.' : '완료 기준이 정해지지 않았어요. sub만 추가할까요?', plan: mode === 'plan' ? { ...PLAN, ...plan } : null });
+    review && mode !== 'garbage' ? read('review.json', JSON.stringify({ summary: '완료 조건을 모두 만족해요.', findings: [] })) : mode === 'garbage' ? '형식이 다른 응답이에요.' : JSON.stringify({ message: mode === 'plan' ? '요청대로 WP 계획을 정리했어요. "미리 보기"를 확인하세요.' : '완료 기준이 정해지지 않았어요. sub만 추가할까요?', plan: mode === 'plan' ? { ...PLAN, ...plan } : null });
   if (!(await say(answer, 'm'))) return;
   active = undefined;
   finish('completed');

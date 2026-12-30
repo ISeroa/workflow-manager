@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { FONT_LIMITS, type CheckResult, type RunOutcome, type SectionId, type ThemeChoice, type ViewState, type WpPrState } from '../shared/types.js';
+import { FONT_LIMITS, type CheckResult, type CodexFinding, type RunOutcome, type SectionId, type ThemeChoice, type ViewState, type WpPrState } from '../shared/types.js';
 import { repoKey, setPersonalPaths } from './personal.js';
 
 /** CT 하나의 로컬 실행 기록. Commit하면 지운다. */
@@ -22,6 +22,27 @@ export interface SessionRecord {
   earlyResumes?: number;
   /** 자동 검증을 시작하지 못했거나 결과를 인정하지 않은 이유 */
   verifyNote?: string;
+  /** 이번 CT 실행에서 Codex 자동 검토를 선택함 */
+  codexReview?: boolean;
+  /** 마지막 Codex 자동 검토 */
+  review?: CodexReviewRecord;
+}
+
+/** Codex 자동 검토 한 번. 실행(run)·작업 트리 지문·CT 계약이 같으면 다시 시작하지 않는다. */
+export interface CodexReviewRecord {
+  id: string;
+  /** 검토한 변경을 남긴 Claude 실행 횟수 (SessionRecord.runs) */
+  run: number;
+  fingerprint: string;
+  contract: string;
+  /** running인데 앱이 검토 중이 아니면 도중에 앱이 꺼진 것이다. */
+  status: 'running' | 'done' | 'error' | 'cancelled';
+  startedAt: string;
+  finishedAt?: string;
+  error?: string;
+  summary?: string;
+  findings?: CodexFinding[];
+  binaries?: string[];
 }
 
 /** 자동 재개 예약. 재개 직전에 아래 값이 모두 그대로일 때만 같은 세션을 이어간다. */
@@ -209,7 +230,7 @@ interface StoreData {
 const THEMES: ThemeChoice[] = ['system', 'light', 'dark'];
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v : undefined);
-const SECTIONS: SectionId[] = ['def', 'chat', 'log', 'diff', 'verify'];
+const SECTIONS: SectionId[] = ['def', 'chat', 'log', 'diff', 'verify', 'review'];
 
 /** 범위를 벗어나거나 숫자가 아니면 기본값 */
 function fontSize(v: unknown, lim: { min: number; max: number; def: number }): number {

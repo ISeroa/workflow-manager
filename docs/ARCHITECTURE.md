@@ -30,6 +30,7 @@ Workflow Manager는 Electron, TypeScript, React, Vite, YAML로 구성하며 Git 
 - `src/core/codex.ts`: 로컬 `codex app-server` 연결 (stdio JSONL). 스레드와 turn을 모두 읽기 전용·승인 없음으로 열고 사용자의 MCP 서버·앱·플러그인을 끈다. ChatGPT 로그인이면 설정된 모델이 `model/list`에 있는지 요청 전에 확인한다
 - `src/core/drafts.ts`: Codex 응답 형식, 초안 → WP 파일 변환, 기준 Commit의 `.workflow`와 합친 로더 검사, 초안 저장
 - `src/core/design.ts`: 설계 대화와 초안 상태. 저장소에 쓰지 않는다 (등록은 `WorkflowService.designRegister`)
+- `src/core/review.ts`: CT 코드 검토의 지침·요청 본문(크기 제한 포함)·응답 형식과 해석. 시작 조건과 기록은 `WorkflowService.autoReview`, 연결은 설계와 같은 `CodexClient`를 쓰되 스레드는 따로 연다
 - `src/main/index.ts`: IPC, 창, 읽기 전용 Viewer, 종료 정책
 - `src/preload/index.ts`: `WfApi` 노출
 - `src/shared/types.ts`: 프로세스 사이 공유 타입
@@ -47,6 +48,7 @@ Workflow Manager는 Electron, TypeScript, React, Vite, YAML로 구성하며 Git 
 | Stacked 관계·Rebase 보호·PR 연결 | `%APPDATA%\workflow-manager\state.json` |
 | Claude 세션·검증 결과·화면 설정 | `%APPDATA%\workflow-manager\` |
 | 한도 초기화 재개 예약 | `state.json` 세션 기록의 `wait` (재개 시각, 브랜치·HEAD, 작업 트리 지문, 실행 설정) |
+| Codex 코드 검토 | `state.json` 세션 기록의 `review` (실행 횟수, 작업 트리 지문, CT 계약, 결과). CT를 Commit하면 세션 기록과 함께 지운다 |
 | WP 설계 초안 | `%APPDATA%\workflow-manager\drafts\<id>.json` (대화, 스레드 ID, WP 파일 내용). 등록 전까지 유일한 원본 |
 | 작업 대화 | `%APPDATA%\workflow-manager\logs\<WP>_<CT>_<세션>.ndjson` (`state.json`에는 저장하지 않음) |
 | 검토한 내용 | `ChangesView.fingerprint`. 확인 체크와 Commit 요청이 이 값에 묶임 |

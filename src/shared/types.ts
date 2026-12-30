@@ -9,7 +9,7 @@ export type ThemeChoice = 'system' | 'light' | 'dark';
 export const FONT_LIMITS = { ui: { min: 12, max: 22, def: 14 }, code: { min: 11, max: 22, def: 13 } } as const;
 
 /** 상세 화면에서 접을 수 있는 영역 */
-export type SectionId = 'def' | 'chat' | 'log' | 'diff' | 'verify';
+export type SectionId = 'def' | 'chat' | 'log' | 'diff' | 'verify' | 'review';
 
 /** 저장소별 화면 펼침 상태 */
 export interface ViewState {
@@ -203,6 +203,30 @@ export interface VerifyView {
   note?: string;
 }
 
+/** Codex 코드 검토의 발견 사항. file·line은 확인할 수 있을 때만 있다. */
+export interface CodexFinding {
+  severity: 'high' | 'medium' | 'low';
+  file?: string;
+  line?: number;
+  title: string;
+  evidence: string;
+}
+
+/** CT 자동 코드 검토의 상태와 결과. Commit 조건에는 영향을 주지 않는다. */
+export interface CodexReviewView {
+  /** waiting: 앞 단계가 끝나면 시작함, skipped: 조건이 맞지 않아 시작하지 않음, done: 결과 있음(발견 사항이 없을 수도 있음), error: 검토 자체가 실패 */
+  status: 'waiting' | 'skipped' | 'running' | 'done' | 'error' | 'cancelled';
+  /** 지금 작업 트리와 CT 계약에 대한 검토인지 */
+  fresh: boolean;
+  /** 기다리거나 시작하지 않은 이유, 실패·중단한 이유 */
+  reason?: string;
+  summary?: string;
+  findings?: CodexFinding[];
+  /** 내용을 볼 수 없어 검토하지 않은 바이너리 파일 */
+  binaries?: string[];
+  at?: string;
+}
+
 export type VerifyEvent =
   | { type: 'started'; names: string[] }
   | { type: 'check-start'; index: number; name: string; command: string }
@@ -263,6 +287,8 @@ export interface ResumeView {
 export interface RunOptions {
   /** 한도 초기화 후 같은 세션으로 자동 재개 */
   autoResume?: boolean;
+  /** 자동 검증을 통과하면 Codex로 변경을 검토 (읽기 전용) */
+  codexReview?: boolean;
 }
 
 /**
@@ -399,7 +425,7 @@ export interface BranchSwitchView {
 }
 
 /** 이 앱이 지금 실제로 실행 중인 작업 종류 */
-export type ActivityKind = 'claude' | 'verify' | 'fetch' | 'commit' | 'push' | 'rebase' | 'switch' | 'pr';
+export type ActivityKind = 'claude' | 'verify' | 'review' | 'fetch' | 'commit' | 'push' | 'rebase' | 'switch' | 'pr';
 
 /**
  * 메인 프로세스 메모리에만 있는 실행 상태. 저장하지 않으므로 앱을 다시 켜면 비어 있다
@@ -418,7 +444,7 @@ export interface Activity {
   startedAt: number;
   /** 마지막으로 출력이 온 시각. 출력이 없는 작업(Commit 등)은 비어 있다. */
   lastOutputAt?: number;
-  /** 앱에서 중단을 지원하는 작업 (Claude, 검증) */
+  /** 앱에서 중단을 지원하는 작업 (Claude, 검증, Codex 검토) */
   cancellable: boolean;
 }
 
@@ -524,6 +550,8 @@ export interface ChangesView {
   protectedFiles: string[];
   needsBinaryAck: boolean;
   verify: VerifyView;
+  /** 이 실행에서 Codex 자동 검토를 골랐거나 남은 검토 결과가 있을 때만 */
+  codexReview?: CodexReviewView;
   commitSubject: string;
   commitTrailers: string[];
 }
@@ -750,6 +778,7 @@ export interface WfApi {
   changes(wp: string, ct: string): Promise<IpcResult<ChangesView>>;
   verify(wp: string, scope: string): Promise<IpcResult<null>>;
   cancelVerify(): Promise<IpcResult<null>>;
+  cancelCodexReview(): Promise<IpcResult<null>>;
   commit(wp: string, ct: string, req: CommitRequest): Promise<IpcResult<{ hash: string }>>;
   fetch(): Promise<IpcResult<null>>;
   push(wp: string): Promise<IpcResult<{ output: string }>>;

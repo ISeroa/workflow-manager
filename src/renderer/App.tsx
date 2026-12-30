@@ -9,6 +9,7 @@ import {
   type ViewState,
   type ChangedFile,
   type ChangesView,
+  type CodexReviewView,
   type CheckResult,
   type ConversationSession,
   type DoctorCheck,
@@ -334,12 +335,12 @@ export function ActivityBar(p: { list: Activity[]; now: number; onShow?: (a: Act
             )}
             {a.detail && <span className="mono faint">{a.detail}</span>}
             <span data-testid="activity-elapsed">경과 {fmtElapsed(p.now - a.startedAt)}</span>
-            {(a.kind === 'claude' || a.kind === 'verify') && (
+            {(a.kind === 'claude' || a.kind === 'verify' || a.kind === 'review') && (
               <span className="muted" data-testid="activity-output">
                 {a.lastOutputAt ? `마지막 출력 ${fmtAgo(p.now - a.lastOutputAt)}` : '아직 출력 없음'}
               </span>
             )}
-            {(a.kind === 'claude' || a.kind === 'verify') && p.now - quiet > QUIET_HINT_MS && (
+            {(a.kind === 'claude' || a.kind === 'verify' || a.kind === 'review') && p.now - quiet > QUIET_HINT_MS && (
               <span className="faint">출력이 없어도 작업 중일 수 있어요</span>
             )}
             <span className="spacer" />
@@ -348,7 +349,7 @@ export function ActivityBar(p: { list: Activity[]; now: number; onShow?: (a: Act
             )}
             {p.onCancel && a.cancellable && (
               <button className="small danger" onClick={() => p.onCancel!(a)} disabled={p.cancelBusy} data-testid={`activity-cancel-${a.kind}`}>
-                {a.kind === 'claude' ? '중단' : '검증 중단'}
+                {a.kind === 'claude' ? '중단' : a.kind === 'review' ? '검토 취소' : '검증 중단'}
               </button>
             )}
           </div>
@@ -405,6 +406,7 @@ export function App() {
   const [approvals, setApprovals] = useState<Record<string, Approval>>({});
   // 한도 초기화 후 자동 재개 선택. 저장하지 않고, 한 번 실행하면 다시 꺼진다.
   const [autoResume, setAutoResume] = useState<Record<string, boolean>>({});
+  const [codexReview, setCodexReview] = useState<Record<string, boolean>>({});
   const [marks, setMarks] = useState<Record<string, Marks>>({});
   const [chat, setChat] = useState<{ key: string; sessions: ConversationSession[] } | null>(null);
   const [chatTick, setChatTick] = useState(0);
@@ -1259,11 +1261,14 @@ export function App() {
         delete n[selKey];
         return n;
       });
-      if ((await call(window.wf.start(sel.wp, sel.ct, { autoResume: !!autoResume[viewKey] }), runError)) !== undefined) resetAutoResume();
+      if ((await call(window.wf.start(sel.wp, sel.ct, { autoResume: !!autoResume[viewKey], codexReview: !!codexReview[viewKey] }), runError)) !== undefined) resetRunOptions();
       await refresh();
     });
 
-  const resetAutoResume = () => setAutoResume(({ [viewKey]: _, ...rest }) => rest);
+  const resetRunOptions = () => {
+    setAutoResume(({ [viewKey]: _, ...rest }) => rest);
+    setCodexReview(({ [viewKey]: _, ...rest }) => rest);
+  };
   const cancelResume = (id: string) =>
     sel &&
     act(async () => {
@@ -1291,8 +1296,8 @@ export function App() {
         delete n[selKey];
         return n;
       });
-      if ((await call(window.wf.restart(sel.wp, sel.ct, sessionId, { autoResume: !!autoResume[viewKey] }), runError)) !== undefined) {
-        resetAutoResume();
+      if ((await call(window.wf.restart(sel.wp, sel.ct, sessionId, { autoResume: !!autoResume[viewKey], codexReview: !!codexReview[viewKey] }), runError)) !== undefined) {
+        resetRunOptions();
         setNotice('이전 세션은 보관하고 새 세션으로 다시 실행했어요.');
       }
       await refresh();
@@ -1328,6 +1333,7 @@ export function App() {
       // 검증 중 상태를 바로 반영해 Commit 버튼이 잠깐이라도 열리지 않게 한다.
       await refresh();
     });
+  const cancelCodexReview = () => act(async () => void (await call(window.wf.cancelCodexReview(), setError)));
   const cancelVerify = () => act(async () => void (await call(window.wf.cancelVerify(), setError)));
 
   const commit = () =>
@@ -1427,7 +1433,7 @@ export function App() {
   const clean = changes ? !changes.dirty : snap.clean;
   const dirtyFiles = changes ? changes.files.map((f) => f.path) : snap.dirtyFiles;
   const running = !!snap.running;
-  const idle = !busy && !running && !snap.verifying && !snap.gitOp && activities.length === 0;
+  const idle = !busy && !running && !snap.verifying && !snap.gitOp && activities.every((a) => a.kind === 'review'); // Codex 검토는 읽기만 하므로 다른 작업을 막지 않는다.
   const currentPkg = snap.packages.find((p) => p.isCurrentBranch);
   const currentPushGuide = currentPkg?.guide?.find((st) => st.due && !st.complete);
   const rv = snap.remote;
@@ -1525,7 +1531,7 @@ export function App() {
           list={activities}
           now={now}
           onShow={(a) => a.wp && a.target && setSel({ wp: a.wp, ct: a.target })}
-          onCancel={(a) => (a.kind === 'claude' ? cancel() : cancelVerify())}
+          onCancel={(a) => (a.kind === 'claude' ? cancel() : a.kind === 'review' ? cancelCodexReview() : cancelVerify())}
         />
         {viewOpen && (
           <div className="view-settings" data-testid="view-settings">
@@ -2030,6 +2036,10 @@ export function App() {
                 />
               )}
 
+              {task.state === 'review' && changes?.codexReview && (
+                <CodexReviewPanel view={changes.codexReview} collapsed={collapsed} onToggle={toggleSection} onCancel={cancelCodexReview} />
+              )}
+
               {task.state === 'review' && changes && (
                 <div className="section" data-testid="commit-area">
                   {changes.blockers.length > 0 && (
@@ -2088,6 +2098,8 @@ export function App() {
         onPush={push}
         autoResume={!!autoResume[viewKey]}
         onAutoResume={(v) => setAutoResume((prev) => ({ ...prev, [viewKey]: v }))}
+        codexReview={!!codexReview[viewKey]}
+        onCodexReview={(v) => setCodexReview((prev) => ({ ...prev, [viewKey]: v }))}
         onRun={run}
         onRestart={restart}
         onCommit={commit}
@@ -2758,6 +2770,64 @@ function VerifyPanel(p: {
   );
 }
 
+const SEVERITY = { high: { cls: 'fail', text: '높음' }, medium: { cls: 'warn', text: '중간' }, low: { cls: 'plain', text: '낮음' } } as const;
+
+/** Codex 자동 코드 검토 결과. 참고용이며 Commit 조건을 바꾸지 않는다. '발견 사항 없음'과 '검토 실패'를 구분해 보여 준다. */
+function CodexReviewPanel(p: { view: CodexReviewView; collapsed: Set<SectionId>; onToggle: (id: SectionId) => void; onCancel: () => void }) {
+  const v = p.view;
+  const findings = v.findings ?? [];
+  const old = !v.fresh;
+  const badge = {
+    waiting: { cls: 'pending', text: '○ 대기' },
+    skipped: { cls: 'plain', text: '– 검토하지 않음' },
+    running: { cls: 'running', text: '◐ 검토 중' },
+    done: findings.length ? { cls: 'warn', text: `! 발견 사항 ${findings.length}` } : { cls: 'done', text: '✓ 발견 사항 없음' },
+    error: { cls: 'fail', text: '✕ 검토 실패' },
+    cancelled: { cls: 'plain', text: '– 중단됨' },
+  }[v.status];
+  return (
+    <Section
+      id="review"
+      title="Codex 코드 검토"
+      collapsed={p.collapsed}
+      onToggle={p.onToggle}
+      testId="codex-review"
+      summary={
+        <>
+          <span className={`badge ${old && v.status !== 'running' ? 'plain' : badge.cls}`} data-testid="codex-review-status">{badge.text}</span>
+          {old && <span className="badge warn" data-testid="codex-review-stale">! 낡음 (이후 변경됨)</span>}
+          {v.at && v.status !== 'running' && <span className="faint">{new Date(v.at).toLocaleTimeString()}</span>}
+        </>
+      }
+      actions={v.status === 'running' && <button className="danger" onClick={p.onCancel} data-testid="codex-review-cancel">검토 취소</button>}
+    >
+      <div className="body review-body">
+        {old && <div className="warn-text">검토를 시작한 뒤 파일이나 작업 정의가 바뀌었어요. 지금 내용에 대한 결과가 아니에요.</div>}
+        {v.status === 'running' && <div className="faint">Codex가 변경을 읽기 전용으로 검토하고 있어요.</div>}
+        {v.reason && (
+          <div className={v.status === 'error' ? 'err-text' : 'muted'} data-testid="codex-review-reason">
+            {v.reason}
+            {v.status === 'error' && ' Claude 변경과 검증 결과는 그대로예요. 변경을 직접 검토하세요.'}
+          </div>
+        )}
+        {v.summary && <div data-testid="codex-review-summary">{v.summary}</div>}
+        {findings.map((f, i) => (
+          <div className="finding" key={i} data-testid="codex-finding">
+            <div className="row">
+              <span className={`badge ${SEVERITY[f.severity].cls}`}>{SEVERITY[f.severity].text}</span>
+              <strong>{f.title}</strong>
+              <span className="mono faint">{f.file ? `${f.file}${f.line ? `:${f.line}` : ''}` : '위치 확인 안 됨'}</span>
+            </div>
+            <div className="finding-evidence">{f.evidence}</div>
+          </div>
+        ))}
+        {!!v.binaries?.length && <div className="faint">바이너리라 검토하지 않은 파일: {v.binaries.join(', ')}</div>}
+        {v.status === 'done' && <div className="faint">참고용 결과예요. 코드 수정이나 Commit은 자동으로 하지 않아요.</div>}
+      </div>
+    </Section>
+  );
+}
+
 function PrPanel(p: {
   pkg: PackageView;
   pr: PrView | null;
@@ -2937,6 +3007,8 @@ function NextBar(p: {
   onPush: (wp: string) => void;
   autoResume: boolean;
   onAutoResume: (v: boolean) => void;
+  codexReview: boolean;
+  onCodexReview: (v: boolean) => void;
   onRun: () => void;
   onRestart: (sessionId: string) => void;
   onCommit: () => void;
@@ -2946,11 +3018,17 @@ function NextBar(p: {
   const rv = snap.remote;
   let text = '';
   let button: React.ReactNode = null;
-  const autoOption = (
+  const runOptions = (
+    <>
     <label className="check" title="사용량 한도에 걸리면 초기화된 뒤 같은 Claude 세션으로 이어서 실행해요. 이번 실행에만 적용돼요.">
       <input type="checkbox" checked={p.autoResume} onChange={(e) => p.onAutoResume(e.target.checked)} disabled={!p.idle} data-testid="auto-resume" />
       한도 초기화 후 자동 재개
     </label>
+    <label className="check" title="자동 검증을 모두 통과하면 Codex가 변경을 읽기 전용으로 검토해요. 코드 수정이나 Commit은 하지 않아요. 이번 실행에만 적용돼요.">
+      <input type="checkbox" checked={p.codexReview} onChange={(e) => p.onCodexReview(e.target.checked)} disabled={!p.idle} data-testid="codex-review-option" />
+      Codex 자동 검토
+    </label>
+    </>
   );
 
   if (snap.gitOp) {
@@ -3021,7 +3099,7 @@ function NextBar(p: {
     } else text = `${task.id}를 Claude에게 맡길 준비가 됐어요.`;
     button ??= (
       <>
-        {autoOption}
+        {runOptions}
         <button className="primary" onClick={p.onRun} disabled={!p.idle || !snap.clean} data-testid="run">
           Claude 실행
         </button>
@@ -3042,10 +3120,12 @@ function NextBar(p: {
     else if (c && c.protectedFiles.length) text = '보호 경로 변경이 직접 작업한 것인지 확인하고 체크하세요.';
     else if (c && c.needsOutOfScopeApproval) text = '범위 밖 변경을 확인하고 승인하세요.';
     else if (!p.manualOk) text = '사람이 확인할 항목을 체크하세요.';
+    else if (c?.codexReview?.status === 'running') text = 'Codex가 변경을 검토하고 있어요. 결과를 기다리거나 지금 Commit을 승인할 수 있어요.';
+    else if (c?.codexReview?.fresh && c.codexReview.findings?.length) text = `Codex 발견 사항 ${c.codexReview.findings.length}건을 확인한 뒤 Commit을 승인하세요.`;
     else text = '변경과 검증 결과를 검토한 뒤 Commit을 승인하세요.';
     button = (
       <>
-        {retry && !retry.blockers.length && autoOption}
+        {retry && !retry.blockers.length && runOptions}
         {retry && (
           <button
             className={retry.blockers.length ? undefined : 'primary'}

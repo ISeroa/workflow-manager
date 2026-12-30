@@ -12,6 +12,7 @@ import {
   type BranchSwitchView,
   type ChangedFile,
   type ChangesView,
+  type CodexReviewView,
   type ConversationSession,
   type DesignCheck,
   type DesignDraft,
@@ -52,10 +53,11 @@ import { currentBranch, git, gitOk, headHash, refExists, status, type StatusEntr
 import { ALWAYS_PROTECTED, hasBinaryExtension, looksBinary, makeClassifier, normalizePath } from './guard.js';
 import { repoKey } from './personal.js';
 import { buildResumePrompt, buildRevisePrompt, buildTaskPrompt, SYSTEM_RULES } from './prompt.js';
+import { buildReviewInput, parseReview, REVIEW_INSTRUCTIONS, REVIEW_SCHEMA } from './review.js';
 import { baseTrailerDone, deriveDone, resolveBaseRef, trailerCommits, TRAILER_PACKAGE, TRAILER_TASK, type DoneInfo } from './status.js';
 import { checkPrTitle, suggestPrTitle } from '../shared/prtitle.js';
 import { anchorMergedInto, backupBranchName, resolveParentRef } from './stack.js';
-import { LocalStore, type ParentPrRecord, type PrLinkRecord, type ResumeWait, type SessionRecord, type StackRecord } from './store.js';
+import { LocalStore, type CodexReviewRecord, type ParentPrRecord, type PrLinkRecord, type ResumeWait, type SessionRecord, type StackRecord } from './store.js';
 import { commitsIn, gitOpState, isAncestor, patchEquivalent, pushWithLease, revParse, runRebase } from './rebase.js';
 import { detectUnreal } from './unreal.js';
 import { treeFingerprint, treeState, VerifyRun, type TreeState } from './verify.js';
@@ -147,6 +149,8 @@ export class WorkflowService extends EventEmitter {
   /** 마지막 실행의 로그가 파일에 모두 쓰일 때까지 (작업 대화가 마지막 응답을 빠뜨리지 않게) */
   private logClosed: Promise<void> = Promise.resolve();
   private verifying?: { wp: string; scope: string; run: VerifyRun };
+  /** 진행 중인 Codex 코드 검토. 읽기만 하므로 다른 작업을 막지 않는다. */
+  private reviewing?: { root: string; wp: string; ct: string; id: string; abort: AbortController; actId?: number };
   private claudeExe?: string;
   private claudeError?: string;
 
@@ -226,6 +230,7 @@ export class WorkflowService extends EventEmitter {
     if (this.gitBusy) throw new UserError(`다른 Git 작업(${this.gitBusy})이 진행 중이에요. 끝난 뒤 다시 시도하세요.`);
     // 앞선 검사를 하는 사이에 자동 재개나 검증이 시작됐으면 작업 트리·HEAD를 바꾸지 않는다.
     if (kind === 'commit' || kind === 'switch' || kind === 'rebase') this.requireIdle();
+    if (kind === 'switch' || kind === 'rebase') this.stopReview('브랜치나 이력을 바꾸는 작업을 시작해 검토를 중단했어요.');
     this.gitBusy = label;
     const id = this.beginActivity({ kind, label, ...info, cancellable: false });
     try {
@@ -273,7 +278,10 @@ export class WorkflowService extends EventEmitter {
     // 확인하는 사이에 자동 재개 등이 시작됐으면 저장소를 바꾸지 않는다.
     this.requireIdle();
     // 다른 저장소의 로그가 섞이지 않게 저장소가 바뀌면 로그 버퍼를 비운다.
-    if (next !== this.root) this.runLogs.clear();
+    if (next !== this.root) {
+      this.runLogs.clear();
+      this.stopReview('다른 저장소를 열어 검토를 중단했어요.');
+    }
     this.root = next;
     this.store.lastRepo = this.root;
     const snap = await this.snapshot();
@@ -1125,7 +1133,7 @@ export class WorkflowService extends EventEmitter {
 
   private launchNew(root: string, snap: Snapshot, pkg: PackageDef, task: TaskDef, opts: RunOptions) {
     const sessionId = crypto.randomUUID();
-    this.store.setSession(root, pkg.id, task.id, { sessionId, branch: snap.branch, startHead: snap.head, runs: 0, extraAllow: [], autoResume: opts.autoResume === true || undefined });
+    this.store.setSession(root, pkg.id, task.id, { sessionId, branch: snap.branch, startHead: snap.head, runs: 0, extraAllow: [], autoResume: opts.autoResume === true || undefined, codexReview: opts.codexReview === true || undefined });
     this.launch(root, pkg, task, sessionId, false, buildTaskPrompt(pkg, task));
   }
 
@@ -1320,6 +1328,7 @@ export class WorkflowService extends EventEmitter {
   /** 앱을 끝낼 때 타이머를 정리한다. 예약은 저장돼 있어 다음 실행에서 다시 확인한다. */
   dispose() {
     this.disposed = true;
+    this.stopReview('앱을 꺼 검토를 중단했어요.');
     this.design.dispose();
     if (this.resumeTimer) clearTimeout(this.resumeTimer);
     this.resumeTimer = undefined;
@@ -1368,9 +1377,9 @@ export class WorkflowService extends EventEmitter {
       parts.push(`검증 "${failed.name}" (\`${failed.command}\`)이 실패했다 (종료 코드 ${failed.exitCode}). 마지막 출력:\n\`\`\`\n${lines}\n\`\`\``);
     }
     if (!parts.length) throw new UserError('추가 작업 내용을 입력하세요.');
-    // 직접 이어가면 남은 자동 재개 예약은 끝난다. 자동 재개 선택도 이 실행에는 적용하지 않는다.
+    // 직접 이어가면 남은 자동 재개 예약은 끝난다. 자동 재개와 Codex 자동 검토 선택도 이 실행에는 적용하지 않는다.
     this.takeWait(root, wp, ct);
-    this.store.setSession(root, wp, ct, { ...(this.store.getSession(root, wp, ct) ?? rec), autoResume: undefined });
+    this.store.setSession(root, wp, ct, { ...(this.store.getSession(root, wp, ct) ?? rec), autoResume: undefined, codexReview: undefined });
     this.launch(root, pkg, task, rec.sessionId, true, buildRevisePrompt(parts.join('\n\n')), { text: req.text.trim(), attachedCheck, allowPaths });
   }
 
@@ -1399,6 +1408,7 @@ export class WorkflowService extends EventEmitter {
       classify: makeClassifier(allow, protect),
     });
     const contract = this.runContract(root, pkg, task);
+    this.stopReview('Claude 실행을 새로 시작해 검토를 중단했어요.');
     this.active = { wp: pkg.id, ct: task.id, sessionId, run };
     const prev = this.store.getSession(root, pkg.id, task.id);
     if (prev?.resumeNote || prev?.verifyNote) this.store.setSession(root, pkg.id, task.id, { ...prev, resumeNote: undefined, verifyNote: undefined });
@@ -1535,6 +1545,8 @@ export class WorkflowService extends EventEmitter {
         if (event.outcome !== 'cancelled') {
           const same = after === fingerprint;
           this.store.setVerify(root, wp, scope, { fingerprint: same ? fingerprint : `changed:${fingerprint}`, results: event.results, at: new Date().toISOString(), logFile });
+          // 이 실행에서 Codex 자동 검토를 골랐으면, 통과한 내용 그대로일 때만 이어서 검토한다 (읽기 전용).
+          if (same && event.outcome === 'passed' && scope !== PACKAGE_SCOPE) void this.autoReview(root, wp, scope, fingerprint);
           if (!same && scope !== PACKAGE_SCOPE) this.setVerifyNote(root, wp, scope, '검증하는 동안 파일이 바뀌어 이 결과를 지금 내용의 결과로 쓰지 않아요. 다시 검증하세요.');
         }
         this.verifying = undefined;
@@ -1554,6 +1566,108 @@ export class WorkflowService extends EventEmitter {
   cancelVerify(): void {
     if (!this.verifying) throw new UserError('실행 중인 검증이 없어요.');
     this.verifying.run.cancel();
+  }
+
+  // ───────────────────────── Codex 코드 검토 ─────────────────────────
+
+  /** 검토 결과를 묶어 둘 CT 계약 (목표·완료 조건·허용 경로·검증) */
+  private reviewContract(root: string, pkg: PackageDef, task: TaskDef): string {
+    const parts = [buildTaskPrompt(pkg, task), this.allowFor(root, pkg, task), this.protectedFor(pkg), task.verify];
+    return crypto.createHash('sha1').update(JSON.stringify(parts)).digest('hex');
+  }
+
+  /** 진행 중인 검토를 끝내고 기록한다. 이미 끝났거나 다른 검토로 바뀌었으면 무시한다. */
+  private endReview(r: NonNullable<WorkflowService['reviewing']>, patch: Partial<CodexReviewRecord>) {
+    if (this.reviewing !== r) return;
+    this.reviewing = undefined;
+    if (r.actId !== undefined) this.endActivity(r.actId);
+    const rec = this.store.getSession(r.root, r.wp, r.ct);
+    if (rec?.review?.id === r.id) this.store.setSession(r.root, r.wp, r.ct, { ...rec, review: { ...rec.review, ...patch, finishedAt: new Date().toISOString() } });
+    this.emit('resume-changed');
+  }
+
+  private stopReview(why: string) {
+    const r = this.reviewing;
+    if (!r) return;
+    this.endReview(r, { status: 'cancelled', error: why });
+    r.abort.abort();
+  }
+
+  cancelCodexReview(): void {
+    if (!this.reviewing) throw new UserError('진행 중인 Codex 검토가 없어요.');
+    this.stopReview('검토를 취소했어요.');
+  }
+
+  /**
+   * 자동 검증이 통과한 직후 부른다. 선택한 실행이고 Claude가 정상 종료했으며, 같은 실행·같은 내용을 아직 검토하지 않았을 때만 시작한다.
+   * 결과를 보여 주기만 한다. 실패해도 변경과 검증 결과는 건드리지 않는다.
+   */
+  private async autoReview(root: string, wp: string, ct: string, fingerprint: string): Promise<void> {
+    const rec = this.store.getSession(root, wp, ct);
+    if (!rec?.codexReview || rec.lastOutcome !== 'success' || this.disposed) return;
+    const prev = rec.review;
+    let found = this.find(wp, ct);
+    const contract = this.reviewContract(root, found.pkg, found.task);
+    if (prev && prev.run === rec.runs && prev.fingerprint === fingerprint && prev.contract === contract) return;
+    this.stopReview('새 내용을 검토하려고 중단했어요.');
+    const r: NonNullable<WorkflowService['reviewing']> = { root, wp, ct, id: crypto.randomUUID(), abort: new AbortController() };
+    this.reviewing = r;
+    // 여기까지 비동기 작업이 없어 같은 내용의 검토가 겹쳐 시작되지 않는다.
+    this.store.setSession(root, wp, ct, { ...rec, review: { id: r.id, run: rec.runs, fingerprint, contract, status: 'running', startedAt: new Date().toISOString() } });
+    r.actId = this.beginActivity({ kind: 'review', label: 'Codex 코드 검토 중', wp, target: ct, cancellable: true });
+    try {
+      const { view } = await this.review(wp, ct);
+      if (this.reviewing !== r) return;
+      found = this.find(wp, ct);
+      const ok = view.fingerprint === fingerprint && view.verify.passed && view.files.length > 0 && view.branch === rec.branch && view.head === rec.startHead && this.reviewContract(root, found.pkg, found.task) === contract;
+      if (!ok) {
+        // 시작하기 전에 조건이 달라졌다. 기록을 되돌려 화면이 지금 상태에 맞는 이유를 보여 주게 한다.
+        const cur = this.store.getSession(root, wp, ct);
+        if (cur?.review?.id === r.id) this.store.setSession(root, wp, ct, { ...cur, review: prev });
+        return this.endReview(r, {});
+      }
+      const input = buildReviewInput(found.pkg, found.task, this.allowFor(root, found.pkg, found.task), view.files, view.verify);
+      const raw = await this.design.codex.turn({
+        cwd: root,
+        instructions: REVIEW_INSTRUCTIONS,
+        text: () => input,
+        schema: REVIEW_SCHEMA,
+        signal: r.abort.signal,
+        onThread: () => {},
+        onText: () => this.touchActivity(r.actId!),
+        onActivity: (label) => {
+          const a = this.acts.get(r.actId!);
+          if (a) a.detail = label;
+          this.touchActivity(r.actId!);
+        },
+      });
+      const binaries = view.files.filter((f) => f.binary).map((f) => f.path);
+      this.endReview(r, { status: 'done', ...parseReview(root, raw), binaries: binaries.length ? binaries : undefined });
+    } catch (e) {
+      this.endReview(r, { status: 'error', error: (e as Error).message });
+    }
+  }
+
+  /** 검토 화면에 보여 줄 Codex 검토 상태. 시작하지 않은 이유는 저장하지 않고 지금 상태에서 구한다. */
+  private codexReviewView(root: string, pkg: PackageDef, task: TaskDef, rec: SessionRecord | undefined, verify: VerifyView, tree: TreeState): CodexReviewView | undefined {
+    const v = rec?.review;
+    if (v) {
+      const fresh = v.fingerprint === tree.fingerprint && v.contract === this.reviewContract(root, pkg, task);
+      const at = v.finishedAt ?? v.startedAt;
+      if (v.status === 'running' && this.reviewing?.id !== v.id) return { status: 'error', fresh, reason: '검토를 마치기 전에 앱이 꺼졌어요.', at };
+      return { status: v.status, fresh, reason: v.error, summary: v.summary, findings: v.findings, binaries: v.binaries, at };
+    }
+    if (!rec?.codexReview) return undefined;
+    const because = (reason: string, status: 'waiting' | 'skipped' = 'skipped'): CodexReviewView => ({ status, fresh: true, reason });
+    if (rec.wait && !this.takenWaits.has(rec.wait.id)) return because('한도 초기화 후 이어서 실행하고 자동 검증을 통과하면 검토해요.', 'waiting');
+    if (rec.lastOutcome !== 'success') return because('Claude가 정상 종료하지 않아 검토하지 않았어요.');
+    if (!verify.items.some((i) => i.kind === 'run')) return because('이 작업에 자동 검증 명령이 없어 검토하지 않았어요.');
+    if (!tree.entries.length) return because('변경이 없어 검토하지 않았어요.');
+    if (this.verifying?.wp === pkg.id && this.verifying.scope === task.id) return because('자동 검증을 통과하면 검토해요.', 'waiting');
+    if (!verify.results) return because('자동 검증이 끝나지 않아(시작 실패·취소·미실행) 검토하지 않았어요.');
+    if (!verify.fresh) return because('자동 검증 결과가 지금 내용의 것이 아니어서 검토하지 않았어요.');
+    if (!verify.passed) return because('자동 검증을 통과하지 못해 검토하지 않았어요.');
+    return because('자동 검증은 통과했지만 검토를 시작하지 못했어요. 검증을 다시 실행하면 검토해요.');
   }
 
   // ───────────────────────── 변경 검토·Commit ─────────────────────────
@@ -1647,6 +1761,7 @@ export class WorkflowService extends EventEmitter {
       protectedFiles,
       needsBinaryAck: files.some((f) => f.binary),
       verify,
+      codexReview: this.codexReviewView(root, pkg, task, rec, verify, tree),
       commitSubject: task.title,
       commitTrailers: [`${TRAILER_PACKAGE}: ${pkg.id}`, `${TRAILER_TASK}: ${task.id}`],
     };
@@ -1754,6 +1869,7 @@ export class WorkflowService extends EventEmitter {
       const check = (await gitOk(root, ['log', '-1', `--format=%(trailers:key=${TRAILER_TASK},valueonly)`])).trim();
       if (check !== ct) throw new UserError(`Commit은 됐지만 trailer를 확인하지 못했어요 (${hash.slice(0, 7)}). git log를 확인하세요.`);
       this.store.deleteSession(root, wp, ct);
+      if (this.reviewing?.wp === wp && this.reviewing.ct === ct) this.stopReview('Commit해 검토를 중단했어요.');
       return { hash };
     });
   }

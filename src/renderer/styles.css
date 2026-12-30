@@ -241,6 +241,10 @@ button.small { padding: 0.05em 0.6em; font-size: 0.88rem; margin-left: 0.5rem; }
 .check-item:last-of-type { border-bottom: 0; }
 .check-row { display: flex; align-items: center; gap: 0.5rem; padding: 0.35rem 0; cursor: pointer; min-width: 0; }
 .check-out { margin: 0 0 0.5rem; padding: 0.5rem 0.7rem; max-height: 18rem; overflow: auto; background: var(--panel-2); border-radius: 6px; font-family: var(--mono); font-size: var(--code-size); white-space: pre-wrap; word-break: break-word; }
+.review-body { display: flex; flex-direction: column; gap: 0.5rem; }
+.finding { border-top: 1px solid var(--border); padding-top: 0.5rem; }
+.finding strong { min-width: 0; overflow-wrap: anywhere; }
+.finding-evidence { margin-top: 0.25rem; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-2); }
 .manual { display: flex; flex-direction: column; gap: 0.3rem; padding-top: 0.5rem; }
 .revise-actions { display: flex; flex-direction: column; gap: 0.4rem; align-items: flex-end; }
 .pr-form { display: flex; flex-direction: column; gap: 0.5rem; }
