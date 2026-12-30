@@ -187,7 +187,9 @@ export interface TurnRequest {
   instructions: string;
   /** 스레드를 새로 만들었을 때(이전 스레드를 잃었을 때 포함) 요청 앞에 붙일 내용 */
   text: (fresh: boolean) => string;
-  schema: Obj;
+  schema?: Obj;
+  /** 이 요청에만 붙이는 앱의 MCP 서버. 있으면 셸을 비롯한 나머지 도구를 끈다 (PIE 위임). */
+  mcp?: { name: string; config: Obj };
   signal: AbortSignal;
   onThread: (threadId: string, lost: boolean) => void;
   /** 스레드까지 준비한 뒤 요청을 보내도 되는지 다시 확인한다. 던지면 turn/start를 보내지 않는다. */
@@ -197,6 +199,16 @@ export interface TurnRequest {
   /** 지금까지 받은 응답 원문 */
   onText: (text: string) => void;
   onActivity: (label: string) => void;
+}
+
+/** 앱의 MCP 서버만 남기고 끄는 설정. 사용자의 MCP 서버·앱·웹 검색은 isolation()이 끈다. */
+function onlyMcp(m: NonNullable<TurnRequest['mcp']>): Obj {
+  const off = ['shell_tool', 'unified_exec', 'view_image', 'image_generation', 'multi_agent', 'goals', 'hooks', 'browser_use', 'browser_use_external', 'computer_use', 'in_app_browser'];
+  return {
+    ...Object.fromEntries(off.map((f) => [`features.${f}`, false])),
+    // 앱이 범위를 정한 도구라 부를 때마다 승인을 묻지 않는다. 연결하지 못하면 도구 없이 진행하지 않고 실패한다.
+    [`mcp_servers.${m.name}`]: { ...m.config, required: true, default_tools_approval_mode: 'approve', startup_timeout_sec: 30, tool_timeout_sec: 180 },
+  };
 }
 
 /** WP 설계와 CT 코드 검토가 함께 쓰는 읽기 전용 Codex. 서버는 처음 필요할 때 켜고, 끊기면 다음 요청에서 다시 연결한다. */
@@ -260,6 +272,25 @@ export class CodexClient {
     }
   }
 
+  /** 로그인 상태와 사용량 한도. 모델은 부르지 않고, 초기화 크레딧을 쓰는 메서드도 부르지 않는다. */
+  async usage(): Promise<{ loggedIn: boolean; who?: string; plan?: string; limits?: Obj; error?: string }> {
+    this.active++;
+    try {
+      const s = await this.connect();
+      const r = await s.request('account/read', { refreshToken: false }, 20_000);
+      const a = r.account as { type?: string; planType?: string; email?: string } | null;
+      if (!a && r.requiresOpenaiAuth !== false) return { loggedIn: false };
+      const out = { loggedIn: true, who: a?.email ?? a?.type, plan: a ? [a.type, a.planType].filter(Boolean).join(' · ') : undefined };
+      try {
+        return { ...out, limits: await s.request('account/rateLimits/read', {}, 20_000) };
+      } catch (e) {
+        return { ...out, error: (e as Error).message };
+      }
+    } finally {
+      this.active--;
+    }
+  }
+
   /** CLI를 업데이트한 뒤 다시 확인할 때 새 버전으로 연결하도록, 진행 중인 요청이 없으면 서버를 내린다. */
   private release() {
     if (!this.active) this.dispose();
@@ -306,7 +337,7 @@ export class CodexClient {
 
   private async openThread(s: CodexServer, o: TurnRequest, config: Obj, model: string | undefined): Promise<{ id: string; fresh: boolean; lost: boolean }> {
     if (o.threadId && s.threads.has(o.threadId)) return { id: o.threadId, fresh: false, lost: false };
-    const common = { cwd: o.cwd, approvalPolicy: 'never', sandbox: 'read-only', developerInstructions: o.instructions, config: this.isolation(config), model };
+    const common = { cwd: o.cwd, approvalPolicy: 'never', sandbox: 'read-only', developerInstructions: o.instructions, config: { ...this.isolation(config), ...(o.mcp ? onlyMcp(o.mcp) : {}) }, model };
     let r: Obj | undefined;
     let lost = false;
     if (o.threadId) {

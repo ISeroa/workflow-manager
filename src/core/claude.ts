@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import type { Denial, PathCategory, RunEvent, RunOutcome, RunStopReason } from '../shared/types.js';
@@ -65,14 +66,43 @@ export function resolveClaudeExe(): string {
   throw new Error('claude 실행 파일을 찾지 못했어요. Claude Code를 설치하거나 WF_CLAUDE_EXE 환경 변수를 설정하세요.');
 }
 
+/**
+ * `/usage`는 CLI가 직접 처리하는 명령이라 모델을 부르지 않는다. 이 명령을 모르는 버전이 문장으로 보내더라도
+ * 모델에 닿지 않게 API 주소를 닫힌 포트로 바꾼다 (사용량은 이 주소와 별도로 조회된다. 2.1.341에서 확인).
+ */
+export function claudeUsage(exe: string, timeoutMs = 30_000): Promise<{ limits: Record<string, unknown>[] } | { error: string }> {
+  assertClaudeAllowed(exe);
+  const cmd = claudeCommand(exe, ['-p', '/usage', '--restricted', '--strict-mcp-config', '--tools', '', '--no-session-persistence', '--output-format', 'stream-json', '--verbose', '--max-turns', '1']);
+  return new Promise((resolve) => {
+    const child = execFile(
+      cmd.file,
+      cmd.args,
+      { encoding: 'utf8', windowsHide: true, timeout: timeoutMs, cwd: os.tmpdir(), maxBuffer: 4 * 1024 * 1024, env: { ...cmd.env, ANTHROPIC_BASE_URL: 'http://127.0.0.1:9' } },
+      (err, stdout) => {
+        for (const line of String(stdout).split('\n')) {
+          try {
+            const m = JSON.parse(line);
+            const limits = m.local_command_run?.command === 'usage' ? m.usage_report?.rate_limits?.limits : undefined;
+            if (Array.isArray(limits) && limits.length) return resolve({ limits });
+          } catch {
+            /* JSON이 아닌 출력 */
+          }
+        }
+        resolve({ error: err?.killed ? 'Claude 사용량 조회가 시간 안에 끝나지 않았어요.' : '이 Claude Code에서 사용량을 읽지 못했어요.' });
+      },
+    );
+    child.stdin?.end();
+  });
+}
+
 /** `claude auth status` 결과. JSON을 읽지 못하면 종료 코드로 판단한다. 실제 작업(유료 호출)은 하지 않는다. */
-export function claudeAuthStatus(exe: string, timeoutMs = 20_000): Promise<{ loggedIn: boolean; who: string; error?: string }> {
+export function claudeAuthStatus(exe: string, timeoutMs = 20_000): Promise<{ loggedIn: boolean; who: string; plan?: string; error?: string }> {
   const cmd = claudeCommand(exe, ['auth', 'status']);
   return new Promise((resolve) => {
     execFile(cmd.file, cmd.args, { encoding: 'utf8', windowsHide: true, timeout: timeoutMs, env: cmd.env }, (err, stdout, stderr) => {
       try {
         const j = JSON.parse(stdout);
-        resolve({ loggedIn: !!j.loggedIn, who: j.email ?? j.authMethod ?? '' });
+        resolve({ loggedIn: !!j.loggedIn, who: j.email ?? j.authMethod ?? '', plan: j.subscriptionType ?? j.authMethod });
       } catch {
         resolve({ loggedIn: !err, who: '', error: err ? (stderr || err.message).trim() : undefined });
       }
@@ -96,9 +126,11 @@ export interface ClaudeRunOptions {
   /** 작업 대화 복원용으로 로그에 함께 남길 정보 */
   logInfo: RunLogInfo;
   classify: (relPath: string) => PathCategory;
+  /** 코드 편집이 아닌 실행(PIE 위임)의 전용 인자. 없으면 편집 세션 인자를 쓴다. */
+  args?: string[];
 }
 
-export function buildClaudeArgs(o: Omit<ClaudeRunOptions, 'exe' | 'cwd' | 'prompt' | 'timeoutMs' | 'logFile' | 'logInfo' | 'classify'>): string[] {
+export function buildClaudeArgs(o: Omit<ClaudeRunOptions, 'exe' | 'cwd' | 'prompt' | 'timeoutMs' | 'logFile' | 'logInfo' | 'classify' | 'args'>): string[] {
   const args = [
     '-p',
     '--restricted',
@@ -184,7 +216,7 @@ export class ClaudeRun extends EventEmitter {
     fs.appendFileSync(this.o.logFile, logHeader(this.o.sessionId, this.o.resume, this.o.logInfo), 'utf8');
     this.log = fs.createWriteStream(this.o.logFile, { flags: 'a' });
     this.logClosed = new Promise((resolve) => this.log!.once('close', () => resolve()));
-    const args = buildClaudeArgs(this.o);
+    const args = this.o.args ?? buildClaudeArgs(this.o);
 
     this.emitEvent({ type: 'started', sessionId: this.o.sessionId, resume: this.o.resume, prompt: this.o.prompt, auto: this.o.logInfo.request?.auto });
     try {
@@ -249,6 +281,7 @@ export class ClaudeRun extends EventEmitter {
         break;
       case 'rate_limit_event': {
         const info = m.rate_limit_info ?? {};
+        this.emit('limit', info);
         this.limit = { rejected: info.status === 'rejected', resetsAt: resetTimeMs(info.resetsAt), credits: info.errorCode === 'credits_required' };
         break;
       }

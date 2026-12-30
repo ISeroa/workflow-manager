@@ -1,7 +1,7 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, powerMonitor, shell } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Activity, CommitRequest, DesignEdit, FixAction, IpcResult, LocalSettings, PathKind, PrRequest, RebaseMode, ThemeChoice, ReviseRequest, RunEventMessage, RunOptions, VerifyEventMessage, ViewerKind, ViewState } from '../shared/types.js';
+import type { Activity, CommitRequest, DesignEdit, FixAction, IpcResult, LocalSettings, PathKind, PieModel, PrRequest, RebaseMode, ThemeChoice, ReviseRequest, RunEventMessage, RunOptions, VerifyEventMessage, ViewerKind, ViewState } from '../shared/types.js';
 import { findTools, runDoctor } from '../core/doctor.js';
 import { refreshPath, runFix } from '../core/installer.js';
 import { UserError, WorkflowService } from '../core/service.js';
@@ -20,6 +20,7 @@ import { runFollowupSmoke } from './smoke-followup.js';
 import { runDesignSmoke } from './smoke-design.js';
 import { runResumeSmoke } from './smoke-resume.js';
 import { runReviewSmoke } from './smoke-review.js';
+import { runPieSmoke } from './smoke-pie.js';
 
 // 스모크 테스트로 켜졌으면 테스트 모드: 실제(유료) Claude·로그인을 쓰지 않는다 (WF_CLAUDE_EXE에 fake가 없으면 실패).
 if (process.argv.some((a) => a.startsWith('--smoke'))) {
@@ -155,6 +156,13 @@ function registerIpc() {
   handle('wf:checkGuide', (_e, wp: string, step: string, index: number, checked: boolean) =>
     wrap(() => service.checkGuide(String(wp), String(step), Number(index), checked === true)),
   );
+  handle('wf:modelUsage', (_e, model: PieModel) => wrap(() => service.modelUsage(model === 'codex' ? 'codex' : 'claude')));
+  handle('wf:pieCheck', (_e, wp: string, step: string, index: number) => wrap(() => service.pieCheck(String(wp), String(step), Number(index))));
+  handle('wf:pieStart', (_e, wp: string, step: string, index: number, model: PieModel) =>
+    wrap(async () => (await service.pieStart(String(wp), String(step), Number(index), model), null)),
+  );
+  handle('wf:pieCancel', () => wrap(async () => (await service.pieCancel(), null)));
+  handle('wf:pieCapture', (_e, wp: string, step: string, index: number, evidence: string) => wrap(() => service.pieCapture(String(wp), String(step), Number(index), String(evidence))));
   handle('wf:copyText', (_e, text: string) => wrap(() => (clipboard.writeText(String(text)), null)));
   handle('wf:createPr', (_e, wp: string, req: PrRequest) => wrap(() => service.createPr(wp, req)));
   handle('wf:codexStatus', () => wrap(() => service.design.codex.status(service.repoRoot)));
@@ -311,7 +319,7 @@ function createWindow() {
 
 /**
  * 본창 종료 정책: 실행 중인 작업을 조용히 잃지 않는다.
- * - Claude·검증·Codex 검토: 확인을 받고, 종료를 고르면 중단한 뒤 닫는다 (기록·로그는 남는다).
+ * - Claude·검증·Codex 검토·PIE 위임: 확인을 받고, 종료를 고르면 중단한 뒤 닫는다 (기록·로그는 남는다).
  * - Commit·Push 등 Git 작업: 도중에 끊으면 저장소가 어중간해질 수 있어 끝날 때까지 닫지 않는다.
  */
 function confirmCloseWithWork(w: BrowserWindow): boolean {
@@ -366,9 +374,18 @@ app.whenReady().then(async () => {
   service.on('activity', (list: Activity[]) => broadcast('wf:activity', list));
   service.design.on('change', (id: string) => broadcast('wf:design-changed', id));
   service.on('resume-changed', () => broadcast('wf:resume-changed', null));
+  service.on('pie-changed', () => broadcast('wf:pie-changed', null));
   // 절전 중에는 타이머가 멈추므로 깨어나면 예약을 바로 다시 확인한다.
   powerMonitor.on('resume', () => void service.checkResume());
-  app.on('will-quit', () => service.dispose());
+  app.on('will-quit', (e) => {
+    // 앱이 시작한 PIE를 에디터에 남기지 않도록 정리를 마친 뒤 끝낸다.
+    if (service.activities.some((a) => a.kind === 'pie')) {
+      e.preventDefault();
+      void service.stopPie('앱을 꺼 PIE 위임을 멈췄어요.').then(() => app.quit());
+      return;
+    }
+    service.dispose();
+  });
   registerIpc();
   createWindow();
   if (process.argv.includes('--smoke')) runSmoke(win!, service);
@@ -384,6 +401,7 @@ app.whenReady().then(async () => {
   if (process.argv.includes('--smoke-followup')) runFollowupSmoke(win!, service);
   if (process.argv.includes('--smoke-resume')) runResumeSmoke(win!, service);
   if (process.argv.includes('--smoke-review')) runReviewSmoke(win!, service);
+  if (process.argv.includes('--smoke-pie')) runPieSmoke(win!, service);
   if (process.argv.includes('--smoke-design')) runDesignSmoke(win!, service);
 });
 

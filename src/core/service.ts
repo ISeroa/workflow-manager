@@ -21,7 +21,11 @@ import {
   type GuideStepView,
   type CommitRequest,
   type GitOpState,
+  type ModelUsage,
   type PackageView,
+  type PieModel,
+  type PieReady,
+  type PieRunView,
   type PushPlan,
   type RebaseMode,
   type RebasePlan,
@@ -43,7 +47,7 @@ import {
   type VerifyEventMessage,
   type VerifyView,
 } from '../shared/types.js';
-import { ClaudeRun, claudeAuthStatus, resolveClaudeExe } from './claude.js';
+import { ClaudeRun, claudeAuthStatus, claudeUsage, resolveClaudeExe } from './claude.js';
 import { readSessionLog } from './conversation.js';
 import { DesignManager } from './design.js';
 import { checkDraftFiles, packageFields, writeDraftFiles, type DraftRecord } from './drafts.js';
@@ -57,8 +61,10 @@ import { buildReviewInput, parseReview, REVIEW_INSTRUCTIONS, REVIEW_SCHEMA } fro
 import { baseTrailerDone, deriveDone, resolveBaseRef, trailerCommits, TRAILER_PACKAGE, TRAILER_TASK, type DoneInfo } from './status.js';
 import { checkPrTitle, suggestPrTitle } from '../shared/prtitle.js';
 import { anchorMergedInto, backupBranchName, resolveParentRef } from './stack.js';
-import { LocalStore, type CodexReviewRecord, type ParentPrRecord, type PrLinkRecord, type ResumeWait, type SessionRecord, type StackRecord } from './store.js';
+import { LocalStore, type CodexReviewRecord, type ParentPrRecord, type PieRunRecord, type PrLinkRecord, type ResumeWait, type SessionRecord, type StackRecord } from './store.js';
 import { commitsIn, gitOpState, isAncestor, patchEquivalent, pushWithLease, revParse, runRebase } from './rebase.js';
+import { claudePieArgs, lockEditor, PIE_INSTRUCTIONS, PIE_SERVER, PieHost, piePrompt, PieSession } from './pie.js';
+import { accountKey, claudeEventUsage, claudeQueryUsage, codexUsage, usageView } from './usage.js';
 import { detectUnreal } from './unreal.js';
 import { treeFingerprint, treeState, VerifyRun, type TreeState } from './verify.js';
 import { loadWorkflow, type GuideStep, type PackageDef, type TaskDef, type VerifyItem, type Workflow } from './workflow.js';
@@ -67,6 +73,8 @@ import { loadWorkflow, type GuideStep, type PackageDef, type TaskDef, type Verif
 export class UserError extends Error {}
 /** 잠시 뒤 다시 하면 될 수 있는 오류. 자동 재개는 예약을 끝내지 않고 미룬다. */
 class RetryableError extends UserError {}
+
+const PIE_BUSY = '이미 진행 중인 PIE 위임이 있어요. 끝나거나 취소한 뒤 다시 맡기세요.';
 
 /** Codex에 검토 요청을 보내지 않고 멈춤. 검토 실패와 구분해 이유만 보여 준다. */
 class ReviewSkipped extends Error {}
@@ -157,8 +165,12 @@ export class WorkflowService extends EventEmitter {
   private verifying?: { wp: string; scope: string; run: VerifyRun };
   /** 진행 중인 Codex 코드 검토. 읽기만 하므로 다른 작업을 막지 않는다. */
   private reviewing?: { root: string; wp: string; ct: string; id: string; abort: AbortController; actId?: number; sent?: boolean };
+  /** 진행 중인 PIE 위임. 작업 트리를 바꾸지 않으므로 다른 작업을 막지 않는다. */
+  private pieRun?: { root: string; id: string; abort: AbortController; why?: string; cancelled?: boolean; done: Promise<void> };
   private claudeExe?: string;
   private claudeError?: string;
+  /** 마지막으로 확인한 Claude 계정 (해시). 실행 중 받은 한도 알림이 어느 계정의 값인지 남긴다. */
+  private claudeAccount?: string;
 
   /** 앱 안의 WP 설계 (Codex 대화와 초안). 저장소에 쓰는 일은 registerDraft만 한다. */
   readonly design: DesignManager;
@@ -240,6 +252,7 @@ export class WorkflowService extends EventEmitter {
     this.gitBusy = label;
     const id = this.beginActivity({ kind, label, ...info, cancellable: false });
     try {
+      if (kind === 'switch' || kind === 'rebase') await this.stopPie('브랜치나 이력을 바꾸는 작업을 시작해 PIE 위임을 멈췄어요.');
       return await fn();
     } finally {
       this.gitBusy = undefined;
@@ -283,6 +296,10 @@ export class WorkflowService extends EventEmitter {
     const next = path.resolve(r.stdout.trim());
     // 확인하는 사이에 자동 재개 등이 시작됐으면 저장소를 바꾸지 않는다.
     this.requireIdle();
+    if (next !== this.root) {
+      await this.stopPie('다른 저장소를 열어 PIE 위임을 멈췄어요.');
+      this.requireIdle();
+    }
     // 다른 저장소의 로그가 섞이지 않게 저장소가 바뀌면 로그 버퍼를 비운다.
     if (next !== this.root) {
       this.runLogs.clear();
@@ -1075,6 +1092,7 @@ export class WorkflowService extends EventEmitter {
   private async requireClaudeLogin(resume = false) {
     if (!this.claudeExe) throw new UserError(this.claudeError ?? 'Claude Code를 찾지 못했어요. 환경 점검을 확인하세요.');
     const a = await claudeAuthStatus(this.claudeExe);
+    if (a.loggedIn) this.claudeAccount = accountKey(a.who);
     if (!a.loggedIn) {
       // 자동 재개는 로그인 상태를 읽지 못한 것(시간 초과 등)과 로그아웃을 구분한다.
       if (resume && a.error) throw new RetryableError(`Claude 로그인 상태를 확인하지 못했어요 (${a.error.split('\n')[0]}).`);
@@ -1335,6 +1353,7 @@ export class WorkflowService extends EventEmitter {
   dispose() {
     this.disposed = true;
     this.stopReview('앱을 꺼 검토를 중단했어요.');
+    void this.stopPie('앱을 꺼 PIE 위임을 멈췄어요.');
     this.design.dispose();
     if (this.resumeTimer) clearTimeout(this.resumeTimer);
     this.resumeTimer = undefined;
@@ -1413,6 +1432,7 @@ export class WorkflowService extends EventEmitter {
       logInfo: { repo: repoKey(root), request },
       classify: makeClassifier(allow, protect),
     });
+    run.on('limit', (info: Record<string, unknown>) => this.noteClaudeLimit(info));
     const contract = this.runContract(root, pkg, task);
     this.stopReview('Claude 실행을 새로 시작해 검토를 중단했어요.');
     this.active = { wp: pkg.id, ct: task.id, sessionId, run };
@@ -2601,7 +2621,7 @@ export class WorkflowService extends EventEmitter {
         beforeCommit: step.beforeCommit,
         passed: passed || undefined,
         beforePr: step.beforePr,
-        items: step.items.map((it, i) => ({ ...it, checked: checked.includes(i) })),
+        items: await Promise.all(step.items.map(async (it, i) => ({ ...it, checked: checked.includes(i), pieRun: it.pie && (await this.pieRunView(root, pkg, done, step, i)) }))),
         due,
         complete,
         stale,
@@ -2664,6 +2684,248 @@ export class WorkflowService extends EventEmitter {
     // 저장한 기록으로 같은 규칙(안내 해시·근거 무효화 포함)을 다시 계산해 그 카드의 최신 상태를 돌려준다.
     const after = (await this.guideView(root, pkg, done, false))!.find((s) => s.id === stepId)!;
     return { step: after, completeChanged: after.complete !== view.complete };
+  }
+
+  // ───────────────────────── PIE 위임 ─────────────────────────
+
+  private noteClaudeLimit(info: Record<string, unknown>) {
+    const rec = claudeEventUsage(info, Date.now(), this.claudeAccount);
+    if (rec) this.store.setUsage('claude', rec);
+  }
+
+  /** 모델별 로그인 상태와 사용량. 모델 요청을 보내지 않고, 얻지 못하면 마지막으로 확인한 값을 그렇다고 표시해 돌려준다. */
+  async modelUsage(model: PieModel): Promise<ModelUsage> {
+    const none = { model, state: 'none' as const, limited: false, windows: [] };
+    let login: ModelUsage['login'] = 'in';
+    let account: string | undefined;
+    let who: string | undefined;
+    let note: string | undefined;
+    if (model === 'claude') {
+      let exe: string;
+      try {
+        exe = this.claudeExe ??= resolveClaudeExe();
+      } catch (e) {
+        return { ...none, login: 'unknown', note: (e as Error).message };
+      }
+      const a = await claudeAuthStatus(exe);
+      if (!a.loggedIn && !a.error) return { ...none, login: 'out', note: CLAUDE_LOGIN_REQUIRED };
+      login = a.loggedIn ? 'in' : 'unknown';
+      account = a.plan;
+      who = accountKey(a.who);
+      if (a.loggedIn) {
+        this.claudeAccount = who;
+        const r = await claudeUsage(exe);
+        if ('limits' in r) this.store.setUsage('claude', claudeQueryUsage(r.limits, Date.now(), who));
+        else note = r.error;
+      } else note = 'Claude 로그인 상태를 확인하지 못했어요.';
+    } else {
+      try {
+        const r = await this.design.codex.usage();
+        if (!r.loggedIn) return { ...none, login: 'out', note: 'Codex에 로그인되어 있지 않아요.' };
+        account = r.plan;
+        who = accountKey(r.who);
+        if (r.limits) this.store.setUsage('codex', codexUsage(r.limits, Date.now(), who));
+        else note = `이 로그인에서 사용량을 읽지 못했어요. ${r.error}`;
+      } catch (e) {
+        login = 'unknown';
+        note = (e as Error).message;
+      }
+    }
+    const rec = this.store.getUsage(model);
+    // 다른 계정에서 본 값은 지금 계정의 사용량이 아니다.
+    if (rec && who && rec.account && rec.account !== who) return { ...none, login, account, note: `${note ?? ''} 다른 계정의 마지막 값은 표시하지 않았어요.`.trim() };
+    if (rec && note && (!who || !rec.account)) note += ' 마지막 값이 지금 계정의 것인지는 확인하지 못했어요.';
+    return { model, login, account, note, ...usageView(rec, Date.now(), !note) };
+  }
+
+  /** 실행한 뒤 안내나 관련 작업이 바뀌었는지 비교할 값. before_commit은 같은 세션의 추가 작업도 구분한다. */
+  private async pieBasis(root: string, pkg: PackageDef, done: Map<string, DoneInfo>, step: GuideStep): Promise<string> {
+    return `${await this.guideBasis(root, pkg, done, step)}:${step.beforeCommit ? (this.store.getSession(root, pkg.id, step.beforeCommit)?.runs ?? 0) : ''}`;
+  }
+
+  private async pieRunView(root: string, pkg: PackageDef, done: Map<string, DoneInfo>, step: GuideStep, index: number): Promise<PieRunView | undefined> {
+    const rec = this.store.getPie(root, pkg.id, step.id, index);
+    if (!rec) return undefined;
+    const { stepHash, basis, ...run } = rec;
+    const stale = stepHash !== step.hash || basis !== (await this.pieBasis(root, pkg, done, step)) || undefined;
+    if (run.status === 'running' && this.pieRun?.id !== run.id) {
+      return { ...run, status: 'unknown', stale, reason: '끝나기 전에 앱이 꺼졌어요.', cleanup: '에디터에 PIE가 떠 있으면 직접 끝내세요.' };
+    }
+    return { ...run, stale };
+  }
+
+  /** 지금 맡길 수 있는 PIE 항목. 확인 체크와 같은 시점에만 허용한다. */
+  private async pieTarget(wp: string, stepId: string, index: number) {
+    const root = this.requireRoot();
+    if (this.reload().errors.length) throw new UserError('.workflow에 오류가 있어 PIE를 맡길 수 없어요.');
+    const pkg = this.pkgOf(wp);
+    const step = pkg.editorGuide?.find((s) => s.id === stepId);
+    const item = step?.items[index];
+    if (!step || !item) throw new UserError(`${wp}에 에디터 안내 ${stepId}의 항목이 없어요.`);
+    if (!item.pie) throw new UserError('이 항목에는 PIE 실행 설정(pie)이 없어요. 직접 확인하세요.');
+    this.requireNotMerged(root, wp);
+    const done = await deriveDone(root, pkg, this.wf!.project);
+    const view = (await this.guideView(root, pkg, done, false))!.find((s) => s.id === stepId)!;
+    if (!view.due) throw new UserError('아직 이 항목을 확인할 시점이 아니에요.');
+    if ((await currentBranch(root)) !== pkg.branch) throw new UserError(`${pkg.branch} 브랜치에서만 맡길 수 있어요.`);
+    return { root, pkg, step, item, spec: item.pie, basis: await this.pieBasis(root, pkg, done, step) };
+  }
+
+  async pieCheck(wp: string, stepId: string, index: number): Promise<PieReady> {
+    const t = await this.pieTarget(wp, stepId, index);
+    if (this.pieRun) return { ready: false, reason: PIE_BUSY };
+    const s = new PieSession(t.spec, t.root, '', () => {});
+    try {
+      return await s.preflight();
+    } finally {
+      await s.finish();
+    }
+  }
+
+  /** 고른 모델 하나로 실행을 시작한다. 실패해도 다른 모델로 넘어가지 않는다. */
+  async pieStart(wp: string, stepId: string, index: number, model: PieModel): Promise<void> {
+    if (model !== 'claude' && model !== 'codex') throw new UserError('Claude와 Codex 중 하나를 고르세요.');
+    if (this.pieRun) throw new UserError(PIE_BUSY);
+    this.requireIdle();
+    const id = crypto.randomUUID();
+    let settle!: () => void;
+    const run: NonNullable<WorkflowService['pieRun']> = { root: this.requireRoot(), id, abort: new AbortController(), done: new Promise((r) => (settle = r)) };
+    this.pieRun = run;
+    let actId: number | undefined;
+    let unlock: (() => void) | undefined;
+    let session: PieSession | undefined;
+    const end = () => {
+      unlock?.();
+      if (actId !== undefined) this.endActivity(actId);
+      this.pieRun = undefined;
+      settle();
+    };
+    try {
+      const t = await this.pieTarget(wp, stepId, index);
+      unlock = await lockEditor(t.root);
+      if (!unlock) throw new UserError('다른 앱 창에서 같은 에디터에 PIE를 맡긴 상태예요. 끝난 뒤 다시 시도하세요.');
+      const target = t.step.after ?? t.step.beforeCommit ?? PACKAGE_SCOPE;
+      actId = this.beginActivity({ kind: 'pie', label: `PIE 위임 실행 중 (${model === 'claude' ? 'Claude' : 'Codex'})`, wp, target, detail: '에디터 확인하는 중', cancellable: true });
+      const dir = this.store.pieDir(id);
+      session = new PieSession(t.spec, t.root, dir, (label) => {
+        const a = this.acts.get(actId!);
+        if (a) a.detail = label;
+        this.touchActivity(actId!);
+      });
+      const ready = await session.preflight();
+      if (!ready.ready) throw new UserError(ready.reason!);
+      if (model === 'claude') {
+        this.claudeExe ??= resolveClaudeExe();
+        await this.requireClaudeLogin();
+      }
+      if (run.abort.signal.aborted) throw new UserError(run.why ?? 'PIE 위임을 취소했어요.');
+      // 확인하는 사이 코드 작업이 시작됐으면 무엇을 확인한 결과인지 알 수 없다.
+      this.requireIdle();
+      fs.mkdirSync(dir, { recursive: true });
+      const rec: PieRunRecord = { id, model, status: 'running', startedAt: new Date().toISOString(), conditions: [], evidence: [], stepHash: t.step.hash, basis: t.basis };
+      this.store.setPie(t.root, wp, stepId, index, rec);
+      const prompt = piePrompt(t.item, t.spec);
+      void this.runPie(run, session, model, prompt, dir)
+        .catch((e: Error) => e.message)
+        .then(async (error) => {
+          const cleanup = await session!.finish();
+          const why = run.why ?? error;
+          const verdict = session!.judge(why);
+          // 실행 기록은 지금 저장소가 아니라 시작한 저장소에 남긴다.
+          this.store.setPie(t.root, wp, stepId, index, { ...rec, ...verdict, status: run.cancelled ? 'cancelled' : verdict.status, cleanup, evidence: session!.evidence, finishedAt: new Date().toISOString() });
+        })
+        .catch((e: Error) => this.store.setPie(t.root, wp, stepId, index, { ...rec, status: 'unknown', reason: e.message, finishedAt: new Date().toISOString() }))
+        .finally(() => {
+          end();
+          this.emit('pie-changed');
+        });
+      this.emit('pie-changed');
+    } catch (e) {
+      await session?.finish();
+      end();
+      throw e instanceof UserError ? e : new UserError((e as Error).message);
+    }
+  }
+
+  /** PIE를 열어 구성을 확인한 뒤, 모델에게 PIE 도구만 주고 끝까지 기다린다. 멈춘 이유가 있으면 돌려준다. */
+  private async runPie(run: NonNullable<WorkflowService['pieRun']>, session: PieSession, model: PieModel, prompt: string, dir: string): Promise<string | undefined> {
+    let host: PieHost | undefined;
+    run.abort.signal.addEventListener('abort', () => session.halt());
+    const limitMs = Number(process.env.WF_PIE_LIMIT_MS ?? 15 * 60_000);
+    const timer = setTimeout(() => {
+      run.why ??= `제한 시간(${Math.round(limitMs / 60_000)}분)을 넘겨 멈췄어요.`;
+      run.abort.abort();
+    }, limitMs);
+    try {
+      const failed = await session.open();
+      if (failed || run.abort.signal.aborted) return failed;
+      host = await PieHost.open(session);
+      if (model === 'codex') {
+        await this.design.codex.turn({
+          cwd: dir,
+          instructions: PIE_INSTRUCTIONS,
+          text: () => prompt,
+          mcp: { name: PIE_SERVER, config: host.config },
+          signal: run.abort.signal,
+          onThread: () => {},
+          onText: () => {},
+          onActivity: () => {},
+        });
+        return undefined;
+      }
+      const sessionId = crypto.randomUUID();
+      const claude = new ClaudeRun({
+        exe: this.claudeExe!,
+        cwd: dir,
+        prompt,
+        systemAppend: PIE_INSTRUCTIONS,
+        sessionId,
+        resume: false,
+        allow: [],
+        protect: [],
+        maxTurns: 0,
+        timeoutMs: limitMs + 60_000,
+        logFile: path.join(dir, 'claude.ndjson'),
+        logInfo: { repo: repoKey(run.root) },
+        classify: () => 'outOfScope',
+        args: claudePieArgs(host, sessionId, this.wf?.project.claude.model),
+      });
+      claude.on('limit', (info: Record<string, unknown>) => this.noteClaudeLimit(info));
+      return await new Promise<string | undefined>((resolve) => {
+        claude.on('event', (e: RunEvent) => e.type === 'done' && resolve(e.outcome === 'success' ? undefined : (e.message ?? 'Claude가 오류로 끝났어요.')));
+        run.abort.signal.addEventListener('abort', () => claude.cancel());
+        claude.start();
+        if (run.abort.signal.aborted) claude.cancel();
+      });
+    } finally {
+      clearTimeout(timer);
+      host?.close();
+    }
+  }
+
+  /** 진행 중인 위임을 멈추고, 앱이 시작한 PIE를 정리할 때까지 기다린다. */
+  async stopPie(why: string): Promise<void> {
+    const r = this.pieRun;
+    if (!r) return;
+    if (!r.abort.signal.aborted) {
+      r.why = why;
+      r.cancelled = true;
+      r.abort.abort();
+    }
+    await r.done;
+  }
+
+  async pieCancel(): Promise<void> {
+    if (!this.pieRun) throw new UserError('진행 중인 PIE 위임이 없어요.');
+    await this.stopPie('사용자가 취소했어요.');
+  }
+
+  /** 위임 실행에서 저장한 캡처. 기록에 있는 것만 읽는다. */
+  pieCapture(wp: string, stepId: string, index: number, evidence: string): string {
+    const rec = this.store.getPie(this.requireRoot(), wp, stepId, index);
+    const e = rec?.evidence.find((x) => x.id === evidence && x.capture);
+    if (!rec || !e) throw new UserError('캡처가 없어요.');
+    return `data:image/png;base64,${fs.readFileSync(path.join(this.store.pieDir(rec.id), `${e.id}.png`)).toString('base64')}`;
   }
 
   // ───────────────────────── WP 완료 (PR Merge 확인) ─────────────────────────

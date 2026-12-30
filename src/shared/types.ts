@@ -375,6 +375,115 @@ export interface PackageView {
   guide?: GuideStepView[];
 }
 
+export type PieModel = 'claude' | 'codex';
+export type PieNetMode = 'standalone' | 'listen_server' | 'dedicated_server';
+
+/** PIE에서 넣어도 되는 입력. 모델은 여기 적힌 id만 고를 수 있다. */
+export interface PieInput {
+  id: string;
+  action: string;
+  value: { x?: number; y?: number; z?: number };
+  holdMs: number;
+}
+
+/** editor-guide.yaml item의 pie 설정 */
+export interface PieSpec {
+  map: string;
+  netMode: PieNetMode;
+  /** 서버(또는 단독 실행) 외 클라이언트 수 */
+  clients: number;
+  inputs: PieInput[];
+  steps: string[];
+  /** 확인할 조건. on은 관찰할 쪽 (server, client1 …, standalone) */
+  expect: { id: string; on: string; text: string }[];
+}
+
+/** 관찰할 수 있는 PIE 월드. 순서가 NarshaMCP의 client_id와 같다. */
+export const pieSides = (s: Pick<PieSpec, 'netMode' | 'clients'>): string[] =>
+  s.netMode === 'standalone' ? ['standalone'] : ['server', ...Array.from({ length: s.clients }, (_, i) => `client${i + 1}`)];
+
+/** 앱이 실제로 수행한 PIE 도구 호출 하나 */
+export interface PieEvidence {
+  id: string;
+  label: string;
+  /** 관찰하거나 입력한 쪽. 로그처럼 나눌 수 없으면 없음 */
+  side?: string;
+  /** 조건의 근거로 쓸 수 있는 관찰인지 (시작·입력은 아님) */
+  observe: boolean;
+  ok: boolean;
+  /** 기다린 조건이 맞지 않았으면 false */
+  met?: boolean;
+  detail: string;
+  at: string;
+  capture?: boolean;
+}
+
+export type PieVerdict = 'pass' | 'fail' | 'unknown';
+
+export interface PieCondition {
+  id: string;
+  on: string;
+  text: string;
+  result: PieVerdict;
+  observed?: string;
+  /** 확인 불가인 이유 */
+  reason?: string;
+  evidence: string[];
+}
+
+/** PIE 위임 실행 한 번. 결과를 보여 주기만 하고 확인 체크나 Commit·Push 조건을 바꾸지 않는다. */
+export interface PieRunView {
+  id: string;
+  model: PieModel;
+  status: 'running' | PieVerdict | 'cancelled';
+  startedAt: string;
+  finishedAt?: string;
+  summary?: string;
+  /** 확인하지 못했거나 멈춘 이유 */
+  reason?: string;
+  /** PIE를 정리하지 못했을 때 사용자가 할 일 */
+  cleanup?: string;
+  conditions: PieCondition[];
+  evidence: PieEvidence[];
+  /** 실행한 뒤 안내나 관련 작업이 바뀜 */
+  stale?: boolean;
+}
+
+/** 실행 전 에디터 상태 */
+export interface PieReady {
+  ready: boolean;
+  /** 지금 실행할 수 없는 이유 */
+  reason?: string;
+}
+
+export interface UsageWindow {
+  label: string;
+  /** 남은 비율(%). 없으면 확인 불가 */
+  remaining?: number;
+  /** 초기화 시각(epoch ms). 없으면 확인 불가 */
+  resetsAt?: number;
+  /** 초기화 시각이 지나 예전 값을 쓸 수 없음 */
+  expired?: boolean;
+}
+
+/** 모델별 사용량. 조회는 모델 요청을 보내지 않는다. */
+export interface ModelUsage {
+  model: PieModel;
+  login: 'in' | 'out' | 'unknown';
+  /** 로그인 방식이나 요금제 (계정 이름은 넣지 않는다) */
+  account?: string;
+  /** now: 방금 조회한 값, last: 마지막으로 확인한 값, none: 확인 불가 */
+  state: 'now' | 'last' | 'none';
+  limited: boolean;
+  windows: UsageWindow[];
+  /** 값을 조회했거나 관찰한 시각 */
+  at?: number;
+  /** query: 사용량 조회, event: Claude 실행 중 받은 한도 알림 */
+  source?: 'query' | 'event';
+  /** 최신 값을 얻지 못한 이유나 값의 범위 */
+  note?: string;
+}
+
 export interface GuideItemView {
   target?: string;
   action: string;
@@ -383,6 +492,10 @@ export interface GuideItemView {
   restartEditor: boolean;
   /** 사람이 확인했다고 체크함 (유효한 기록만) */
   checked: boolean;
+  /** 모델에게 맡길 수 있는 PIE 설정 */
+  pie?: PieSpec;
+  /** 마지막 위임 실행 */
+  pieRun?: PieRunView;
 }
 
 export interface GuideStepView {
@@ -425,7 +538,7 @@ export interface BranchSwitchView {
 }
 
 /** 이 앱이 지금 실제로 실행 중인 작업 종류 */
-export type ActivityKind = 'claude' | 'verify' | 'review' | 'fetch' | 'commit' | 'push' | 'rebase' | 'switch' | 'pr';
+export type ActivityKind = 'claude' | 'verify' | 'review' | 'pie' | 'fetch' | 'commit' | 'push' | 'rebase' | 'switch' | 'pr';
 
 /**
  * 메인 프로세스 메모리에만 있는 실행 상태. 저장하지 않으므로 앱을 다시 켜면 비어 있다
@@ -444,7 +557,7 @@ export interface Activity {
   startedAt: number;
   /** 마지막으로 출력이 온 시각. 출력이 없는 작업(Commit 등)은 비어 있다. */
   lastOutputAt?: number;
-  /** 앱에서 중단을 지원하는 작업 (Claude, 검증, Codex 검토) */
+  /** 앱에서 중단을 지원하는 작업 (Claude, 검증, Codex 검토, PIE 위임) */
   cancellable: boolean;
 }
 
@@ -802,6 +915,16 @@ export interface WfApi {
   saveView(view: ViewState): Promise<IpcResult<null>>;
   /** "에디터에서 할 일" 항목 확인 체크 (사람의 확인 기록일 뿐 다른 단계를 통과 처리하지 않음) */
   checkGuide(wp: string, step: string, index: number, checked: boolean): Promise<IpcResult<GuideCheckResult>>;
+  /** 모델 사용량 조회. 모델 요청을 보내지 않는다. */
+  modelUsage(model: PieModel): Promise<IpcResult<ModelUsage>>;
+  /** PIE를 맡길 수 있는 에디터 상태인지 확인한다. 에디터는 바꾸지 않는다. */
+  pieCheck(wp: string, step: string, index: number): Promise<IpcResult<PieReady>>;
+  /** 고른 모델 하나로 PIE 항목을 실행한다. 시작하면 바로 돌아오고 끝나면 onPieChange로 알린다. */
+  pieStart(wp: string, step: string, index: number, model: PieModel): Promise<IpcResult<null>>;
+  pieCancel(): Promise<IpcResult<null>>;
+  /** 위임 실행에서 저장한 캡처 (data URL) */
+  pieCapture(wp: string, step: string, index: number, evidence: string): Promise<IpcResult<string>>;
+  onPieChange(cb: () => void): () => void;
   /** 텍스트를 클립보드에 복사 (대상 경로 복사) */
   copyText(text: string): Promise<IpcResult<null>>;
   /** 연결된 PR 상태를 GitHub에서 다시 확인한다 (중복 호출은 하나로 합친다) */

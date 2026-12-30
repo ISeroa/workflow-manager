@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { FONT_LIMITS, type CheckResult, type CodexFinding, type RunOutcome, type SectionId, type ThemeChoice, type ViewState, type WpPrState } from '../shared/types.js';
+import { FONT_LIMITS, type CheckResult, type CodexFinding, type PieModel, type PieRunView, type RunOutcome, type SectionId, type ThemeChoice, type ViewState, type WpPrState } from '../shared/types.js';
 import { repoKey, setPersonalPaths } from './personal.js';
+import type { UsageRecord } from './usage.js';
 
 /** CT 하나의 로컬 실행 기록. Commit하면 지운다. */
 export interface SessionRecord {
@@ -197,6 +198,12 @@ export interface GuideCheckRecord {
   at: string;
 }
 
+/** PIE 위임 실행 기록. 확인 체크(GuideCheckRecord)와 별개다. */
+export interface PieRunRecord extends Omit<PieRunView, 'stale'> {
+  stepHash: string;
+  basis: string;
+}
+
 interface RepoData {
   sessions: Record<string, SessionRecord>;
   verify?: Record<string, VerifyRecord>;
@@ -214,6 +221,8 @@ interface RepoData {
   prs?: Record<string, PrLinkRecord>;
   /** "에디터에서 할 일" 사람 확인 기록 (키: WP/step id). 공용 YAML에는 쓰지 않는다. */
   guides?: Record<string, GuideCheckRecord>;
+  /** PIE 위임의 마지막 실행 (키: WP/step id/항목 번호) */
+  pie?: Record<string, PieRunRecord>;
 }
 
 interface Settings {
@@ -228,6 +237,8 @@ interface StoreData {
   lastRepo?: string;
   settings: Settings;
   repos: Record<string, RepoData>;
+  /** 마지막으로 확인한 모델 사용량. 계정은 해시로만 남긴다. */
+  usage?: Partial<Record<PieModel, UsageRecord>>;
 }
 
 const THEMES: ThemeChoice[] = ['system', 'light', 'dark'];
@@ -307,7 +318,12 @@ export class LocalStore {
       claudeExe: str(s.claudeExe),
       ghExe: str(s.ghExe),
     };
-    return { lastRepo: str(raw.lastRepo), settings, repos };
+    const usage: StoreData['usage'] = {};
+    for (const m of ['claude', 'codex'] as const) {
+      const u = isObj(raw.usage) ? raw.usage[m] : undefined;
+      if (isObj(u) && typeof u.at === 'number' && Array.isArray(u.windows)) usage[m] = u as unknown as UsageRecord;
+    }
+    return { lastRepo: str(raw.lastRepo), settings, repos, usage };
   }
 
   private save() {
@@ -557,6 +573,29 @@ export class LocalStore {
     return keys.length;
   }
 
+  getUsage(model: PieModel): UsageRecord | undefined {
+    return this.data.usage?.[model];
+  }
+
+  setUsage(model: PieModel, rec: UsageRecord) {
+    (this.data.usage ??= {})[model] = rec;
+    this.save();
+  }
+
+  getPie(root: string, wp: string, step: string, index: number): PieRunRecord | undefined {
+    return this.repo(root).pie?.[`${wp}/${step}/${index}`];
+  }
+
+  setPie(root: string, wp: string, step: string, index: number, rec: PieRunRecord) {
+    (this.repo(root).pie ??= {})[`${wp}/${step}/${index}`] = rec;
+    this.save();
+  }
+
+  /** PIE 위임 실행의 작업 폴더 (모델 로그와 캡처) */
+  pieDir(id: string): string {
+    return path.join(this.dir, 'pie', id);
+  }
+
   getGuide(root: string, wp: string, step: string): GuideCheckRecord | undefined {
     return this.repo(root).guides?.[`${wp}/${step}`];
   }
@@ -566,12 +605,15 @@ export class LocalStore {
     this.save();
   }
 
-  /** WP의 에디터 확인 기록을 모두 지운다 (Rebase 후 재확인). */
+  /** WP의 에디터 확인 기록과 PIE 위임 결과를 모두 지운다 (Rebase 후 재확인). */
   clearGuides(root: string, wp: string): number {
     const g = this.repo(root).guides ?? {};
     const keys = Object.keys(g).filter((k) => k.startsWith(`${wp}/`));
     for (const k of keys) delete g[k];
-    if (keys.length) this.save();
+    const pie = this.repo(root).pie ?? {};
+    const runs = Object.keys(pie).filter((k) => k.startsWith(`${wp}/`));
+    for (const k of runs) delete pie[k];
+    if (keys.length || runs.length) this.save();
     return keys.length;
   }
 

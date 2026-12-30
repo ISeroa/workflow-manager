@@ -31,6 +31,13 @@ if (args[0] === 'auth' && args[1] === 'status') {
   process.exitCode = loggedIn ? 0 : 1;
   return;
 }
+// 사용량 조회(/usage): 모델을 부르지 않는 로컬 명령. FAKE_CLAUDE_USAGE_FILE이 없으면 사용량을 주지 못하는 버전처럼 답한다.
+if (args[0] === '-p' && args[1] === '/usage') {
+  const file = process.env.FAKE_CLAUDE_USAGE_FILE;
+  const limits = file && fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+  process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [] }, usage_report: { rate_limits: limits && { limits } }, local_command_run: { command: 'usage', args: '' } }) + '\n');
+  return;
+}
 const sessionId = args[args.indexOf(args.includes('--resume') ? '--resume' : '--session-id') + 1];
 let delay = Number(process.env.FAKE_CLAUDE_DELAY_MS ?? 0);
 const tick = Number(process.env.FAKE_CLAUDE_TICK_MS ?? 0);
@@ -48,6 +55,14 @@ process.stdin.on('end', async () => {
     // 인증 실패: 파일을 건드리지 않고 오류 결과로 끝난다.
     out({ type: 'result', subtype: 'success', is_error: true, result: 'Invalid API key · Please run /login', num_turns: 0, total_cost_usd: 0, permission_denials: [] });
     process.exitCode = 1;
+    return;
+  }
+  // PIE 위임: 앱이 붙인 MCP 서버의 도구만 쓴다.
+  if (args.includes('--mcp-config')) {
+    if (process.env.FAKE_CLAUDE_LIMIT_FILE && fs.existsSync(process.env.FAKE_CLAUDE_LIMIT_FILE)) out({ type: 'rate_limit_event', rate_limit_info: JSON.parse(fs.readFileSync(process.env.FAKE_CLAUDE_LIMIT_FILE, 'utf8')).info });
+    const error = await require('./fake-pie-model.js')('claude', JSON.parse(args[args.indexOf('--mcp-config') + 1]).mcpServers.wf_pie, prompt);
+    out({ type: 'result', subtype: 'success', is_error: !!error, result: error ?? 'ok', num_turns: 1, total_cost_usd: 0, permission_denials: [] });
+    process.exitCode = error ? 1 : 0;
     return;
   }
   const limitFile = process.env.FAKE_CLAUDE_LIMIT_FILE;

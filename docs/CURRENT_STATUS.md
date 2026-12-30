@@ -24,6 +24,7 @@
 - 한도 초기화 후 자동 재개와 자동 검증 결과·시작 오류 표시 (2026-12-29)
 - 앱 안의 Codex WP 설계, 초안 미리 보기, 새 브랜치 등록 (2026-12-29)
 - CT별 Codex 자동 코드 검토 (2026-12-30)
+- Editor Guide의 PIE 위임과 모델별 사용량 표시 (2026-12-30)
 - 설정 저장, Viewer, 실행 상태 UI
 - fake Claude 격리와 `spawn EFTYPE` 제거
 - 기능별 E2E와 Electron Smoke
@@ -66,6 +67,10 @@ CT별 Codex 자동 검토 추가 후 실행 (2026-12-30): `typecheck` 통과, `e
 
 Codex 검토 요청 직전 재확인과 앱 여러 개의 중복 요청 방지 추가 후 실행 (2026-12-30): `typecheck` 통과, `e2e:review` 72/72, `e2e:resume` 59/59 (재실행), `e2e:codex` 109/109, `e2e:retry` 31/31, `e2e:guide` 74/74, `e2e:isolation` 13/13, `e2e:followup` 44/44, `e2e:complete` 28/28, `smoke:review` 14/14, `smoke:resume` 12/12, `smoke:design` 16/16, `smoke:followup` 29/29. `e2e:resume`은 다른 테스트와 함께 돌 때 `race2`의 테스트 저장소를 다시 만드는 명령이 한 번 실패했다. 원인은 확인하지 못했고, 단독으로 `race2` 3회와 전체를 다시 돌려 통과했다. 나머지 e2e·smoke는 다시 실행하지 않았다.
 
+PIE 위임 추가 후 실행 (2026-12-30): `typecheck` 통과, `e2e:pie` 108/108, `smoke:pie` 31/31 (모델 호출 전 PIE 확인까지 반영해 이 둘과 `e2e:guide`, `smoke:guide`만 재실행), `e2e:guide` 74/74, `e2e:review` 72/72, `e2e:codex` 109/109, `e2e:resume` 59/59, `e2e:retry` 31/31, `e2e:followup` 44/44, `e2e:isolation` 13/13, `e2e:rebase` 74/74, `e2e:stack` 83/83, `e2e:complete` 28/28, `e2e:prtitle` 20/20, `smoke:guide` 28/28, `smoke:followup` 29/29, `smoke:ui` 15/15, `smoke:review` 14/14, `smoke:resume` 12/12, `smoke:design` 16/16, `smoke:view` 63/63, `smoke:rebase` 17/17, `smoke:complete` 13/13. 처음에 E2E를 4개씩 겹쳐 돌렸을 때 `e2e:review` 8건과 `e2e:resume` 2건이 실패하고 5종이 시간 안에 끝나지 않았다. 겹침을 줄여 다시 돌리면 모두 통과했다. `smoke:stack`, `smoke:recovery`, `smoke:prtitle`, `smoke:settings`, `smoke:doctor`는 실행하지 않았다.
+
+실제 CLI와는 모델을 부르지 않는 범위만 확인했다 (Claude Code 2.1.341, codex-cli 0.180.0): 사용량 조회, 제한된 PIE 도구 서버 연결, 가짜 에디터를 쓴 Codex의 도구 호출.
+
 전체 회귀 뒤 fake Claude `EFTYPE` 제거를 적용했고 `typecheck`, `e2e:isolation`, `smoke:doctor`를 다시 통과했다.
 
 ## 남은 결정과 한계
@@ -77,6 +82,13 @@ Codex 검토 요청 직전 재확인과 앱 여러 개의 중복 요청 방지 �
 - 실제 Codex: 2026-12-30 LB에서 codex-cli 0.180.0·`gpt-6.2-sol`로 설계 요청을 두 번(기준 전달 수정 전후 1회씩) 보내 각각 약 1분 만에 초안을 받았고, 등록 전 검사 오류가 없었다 (`before: PR` 단계 없음 경고 1건, LB·LB-wiki 변경 없음). 수정 뒤에는 저장소 파일을 모두 기준 Commit(`origin/master`)에서 읽었다. Git에 올리지 않은 `CLAUDE.md`를 작업 트리에서 읽으라는 안내는 그 뒤에 추가해 실제 모델로 확인하지 않았다. 스레드 이어가기, 대화로 초안 수정, 실제 등록도 확인하지 않았다
 - `e2e:guide`가 다른 테스트와 동시에 돌 때 테스트의 `git checkout`이 `index.lock`과 겹쳐 한 번 중단됐다. 단독 재실행은 74/74 통과했다
 - 실제 Codex로 CT 코드를 검토하는 것 (응답 품질, 출력 형식 수용, 걸리는 시간). fake Codex로만 확인했다
+- 실제 LB PIE 위임 (2026-12-30, NarshaMCP 0.14.7, 처음 두 항목은 `Lvl_GameplayTest`). LB에는 시험 설정을 남기지 않았다
+  - Standalone: Claude가 이동 입력 전후 위치(X 0 → 511.767, Y 0 유지)를 읽고 `통과`로 보고했다. 캡처와 앱의 PIE 종료도 동작했다
+  - Listen Server + Client 1: 모델 없이 구성 되읽기, 쪽별 플레이어 상태, client1 Attribute, 종료를 확인했다. **입력은 되지 않는다.** NarshaMCP가 PIE 월드가 둘 이상이면 `SINGLE_PIE_REQUIRED`로 거부한다. 앱은 `inputs`가 있는 멀티플레이 항목을 모델을 부르기 전에 이유를 보이고 막는다. 관찰만 하는 항목은 맡길 수 있다
+  - Listen Server + Client 1 관찰 (`Lvl_Stage01_Elite_Blockout`, 앱 화면에서 실행): Codex가 server와 client1의 로컬 플레이어 Pawn을 각각 읽고 `통과`로 보고했다. 시험용 안내 step은 LB에서 다시 뺐다
+  - 에디터를 켠 뒤 첫 PIE는 네 번 중 세 번 `PIE_MAP_QUERY_FAILED`로 실패했다. 그래서 앱이 모델을 부르기 전에 PIE를 열어 확인하고, 이 오류면 한 번 더 열게 했다. 세 번째 실패 때 `stop_play`가 10초 시간 초과로 돌아와 다시 열지 못해, 이제 종료 응답이 시간을 넘기면 PIE가 끝났는지 최대 30초 확인한 뒤 다시 연다. 고친 뒤 새로 켠 에디터에서는 첫 PIE가 한 번에 열려 **다시 여는 경로는 가짜 에디터로만 확인했다**
+  - 시험에서 찾아 고친 것: PIE 시작과 로그 조회의 인자 이름, 결과 뒤에 붙는 안내 문장, 구성 확인 실패 뒤 정리, 투명하게 저장되던 캡처, 어느 창인지 모르는 캡처를 한쪽의 근거로 기록하던 것
+  - 남은 확인: 멀티플레이 입력 방법, 실제 에디터에서 첫 PIE 실패 뒤 다시 열기, 실제 에디터에서 취소, NavMesh 상태. LB 작업 브랜치의 editor-guide에는 아직 `pie` 설정이 없다
 - 실제 LB에서 WP 등록부터 첫 CT 빌드까지
 - 별도 승인 후 실제 GitHub PR·Merge 통합 검증
 - 앱 밖에서 시작한 Rebase

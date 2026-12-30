@@ -46,6 +46,16 @@ const PLAN = {
 
 async function turn(id, p) {
   const text = p.input[0].text;
+  // PIE 위임: 스레드에 붙은 앱의 MCP 서버 도구만 쓴다.
+  if (pieThreads.has(p.threadId)) {
+    const t = { id: `turn-${++seq}`, status: 'inProgress', items: [], error: null };
+    active = { id: t.id, threadId: p.threadId };
+    out({ id, result: { turn: t } });
+    const error = await require('./fake-pie-model.js')('codex', pieThreads.get(p.threadId), text, () => active?.id === t.id);
+    if (active?.id !== t.id) return;
+    active = undefined;
+    return out({ method: 'turn/completed', params: { threadId: p.threadId, turn: { ...t, status: error ? 'failed' : 'completed', error: error ? { message: error, codexErrorInfo: 'other' } : null } } });
+  }
   const next = read('next.json');
   if (next) fs.rmSync(f('next.json'));
   const { mode = text.includes('초안') ? 'plan' : 'ask', plan } = next ? JSON.parse(next) : {};
@@ -103,7 +113,13 @@ async function turn(id, p) {
   finish('completed');
 }
 
+const pieThreads = new Map();
 const handlers = {
+  // limits.json: account/rateLimits/read 응답. 없으면 이 로그인에서 지원하지 않는 것처럼 거절한다.
+  'account/rateLimits/read': () => {
+    if (!fs.existsSync(f('limits.json'))) throw new Error('rate limits unavailable for this account');
+    return JSON.parse(read('limits.json'));
+  },
   initialize: () => ({ userAgent: 'fake-codex', codexHome: dir, platformFamily: 'windows', platformOs: 'windows' }),
   'account/read': () => (read('auth', '').trim() === 'logged-out' ? { account: null, requiresOpenaiAuth: true } : { account: { type: 'chatgpt', email: 'fake@example.invalid', planType: 'plus' }, requiresOpenaiAuth: true }),
   'config/read': () => ({ config: { model: read('model', 'fake-1').trim() || null, mcp_servers: { writer: { command: 'x' } } }, origins: {} }),
@@ -116,6 +132,7 @@ const handlers = {
   },
   'thread/start': (p) => {
     const id = `thread-${Date.now()}-${process.pid}`;
+    if (p.config?.['mcp_servers.wf_pie']) pieThreads.set(id, p.config['mcp_servers.wf_pie']);
     fs.writeFileSync(f('threads.json'), JSON.stringify([...threads(), id]));
     return open(id, p);
   },

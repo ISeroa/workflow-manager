@@ -39,6 +39,16 @@ const api: WfApi = {
   saveView: (view) => ipcRenderer.invoke('wf:saveView', view),
   checkPrs: () => ipcRenderer.invoke('wf:checkPrs'),
   checkGuide: (wp, step, index, checked) => ipcRenderer.invoke('wf:checkGuide', wp, step, index, checked),
+  modelUsage: (model) => ipcRenderer.invoke('wf:modelUsage', model),
+  pieCheck: (wp, step, index) => ipcRenderer.invoke('wf:pieCheck', wp, step, index),
+  pieStart: (wp, step, index, model) => ipcRenderer.invoke('wf:pieStart', wp, step, index, model),
+  pieCancel: () => ipcRenderer.invoke('wf:pieCancel'),
+  pieCapture: (wp, step, index, evidence) => ipcRenderer.invoke('wf:pieCapture', wp, step, index, evidence),
+  onPieChange: (cb) => {
+    const h = () => cb();
+    ipcRenderer.on('wf:pie-changed', h);
+    return () => ipcRenderer.removeListener('wf:pie-changed', h);
+  },
   copyText: (text) => ipcRenderer.invoke('wf:copyText', text),
   pickPath: (kind) => ipcRenderer.invoke('wf:pickPath', kind),
   clearPath: (kind) => ipcRenderer.invoke('wf:clearPath', kind),

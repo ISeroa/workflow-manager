@@ -38,6 +38,7 @@ import {
   type WfApi,
 } from '../shared/types';
 import { checkPrTitle } from '../shared/prtitle';
+import { PieDialog, PieResult } from './Pie';
 import { Composer, Conversation } from './Conversation';
 import { DesignPanel } from './Design';
 
@@ -335,7 +336,7 @@ export function ActivityBar(p: { list: Activity[]; now: number; onShow?: (a: Act
             )}
             {a.detail && <span className="mono faint">{a.detail}</span>}
             <span data-testid="activity-elapsed">경과 {fmtElapsed(p.now - a.startedAt)}</span>
-            {(a.kind === 'claude' || a.kind === 'verify' || a.kind === 'review') && (
+            {(a.kind === 'claude' || a.kind === 'verify' || a.kind === 'review' || a.kind === 'pie') && (
               <span className="muted" data-testid="activity-output">
                 {a.lastOutputAt ? `마지막 출력 ${fmtAgo(p.now - a.lastOutputAt)}` : '아직 출력 없음'}
               </span>
@@ -349,7 +350,7 @@ export function ActivityBar(p: { list: Activity[]; now: number; onShow?: (a: Act
             )}
             {p.onCancel && a.cancellable && (
               <button className="small danger" onClick={() => p.onCancel!(a)} disabled={p.cancelBusy} data-testid={`activity-cancel-${a.kind}`}>
-                {a.kind === 'claude' ? '중단' : a.kind === 'review' ? '검토 취소' : '검증 중단'}
+                {a.kind === 'claude' ? '중단' : a.kind === 'review' ? '검토 취소' : a.kind === 'pie' ? 'PIE 취소' : '검증 중단'}
               </button>
             )}
           </div>
@@ -652,6 +653,7 @@ export function App() {
 
   // 자동 재개 예약이 생기거나 끝나면 (이 창에서 누른 것이 없어도) 상태를 다시 읽는다.
   useEffect(() => window.wf.onResumeChange(() => void refresh()), [refresh]);
+  useEffect(() => window.wf.onPieChange(() => void refresh()), [refresh]);
 
   // 다른 창에서 바꾼 테마·글자 설정을 반영한다.
   useEffect(
@@ -835,6 +837,9 @@ export function App() {
     d.ahead = String(snap?.remote?.ahead ?? '');
     d.branch = snap?.branch ?? '';
   }, [task, changes, changesLoading, busy, snap, isPrSel]);
+
+  /** [대신 맡기기]를 누른 PIE 항목 */
+  const [pieItem, setPieItem] = useState<{ wp: string; step: string; index: number } | null>(null);
 
   const act = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -1333,6 +1338,7 @@ export function App() {
       // 검증 중 상태를 바로 반영해 Commit 버튼이 잠깐이라도 열리지 않게 한다.
       await refresh();
     });
+  const cancelPie = () => act(async () => void (await call(window.wf.pieCancel(), setError)));
   const cancelCodexReview = () => act(async () => void (await call(window.wf.cancelCodexReview(), setError)));
   const cancelVerify = () => act(async () => void (await call(window.wf.cancelVerify(), setError)));
 
@@ -1433,7 +1439,9 @@ export function App() {
   const clean = changes ? !changes.dirty : snap.clean;
   const dirtyFiles = changes ? changes.files.map((f) => f.path) : snap.dirtyFiles;
   const running = !!snap.running;
-  const idle = !busy && !running && !snap.verifying && !snap.gitOp && activities.every((a) => a.kind === 'review'); // Codex 검토는 읽기만 하므로 다른 작업을 막지 않는다.
+  const idle = !busy && !running && !snap.verifying && !snap.gitOp && activities.every((a) => a.kind === 'review' || a.kind === 'pie'); // Codex 검토와 PIE 위임은 작업 트리를 바꾸지 않으므로 다른 작업을 막지 않는다.
+  const pieBusy = activities.some((a) => a.kind === 'pie');
+  const pieView = pieItem && snap.packages.find((p) => p.id === pieItem.wp)?.guide?.find((s) => s.id === pieItem.step)?.items[pieItem.index];
   const currentPkg = snap.packages.find((p) => p.isCurrentBranch);
   const currentPushGuide = currentPkg?.guide?.find((st) => st.due && !st.complete);
   const rv = snap.remote;
@@ -1526,12 +1534,16 @@ export function App() {
         <button onClick={openRepo} disabled={!idle}>저장소 변경</button>
       </div>
 
+      {pieItem && pieView?.pie && (
+        <PieDialog {...pieItem} item={pieView} onClose={() => setPieItem(null)} />
+      )}
+
       <div>
         <ActivityBar
           list={activities}
           now={now}
           onShow={(a) => a.wp && a.target && setSel({ wp: a.wp, ct: a.target })}
-          onCancel={(a) => (a.kind === 'claude' ? cancel() : a.kind === 'review' ? cancelCodexReview() : cancelVerify())}
+          onCancel={(a) => (a.kind === 'claude' ? cancel() : a.kind === 'review' ? cancelCodexReview() : a.kind === 'pie' ? cancelPie() : cancelVerify())}
         />
         {viewOpen && (
           <div className="view-settings" data-testid="view-settings">
@@ -1694,6 +1706,10 @@ export function App() {
                   onCheck={(step, i, c) => checkGuide(pkg.id, step, i, c)}
                   onCopy={copyText}
                   busy={busy}
+                  onDelegate={(step, i) => setPieItem({ wp: pkg.id, step, index: i })}
+                  onCancelPie={cancelPie}
+                  canDelegate={idle && pkg.isCurrentBranch}
+                  pieBusy={pieBusy}
                 />
               }
             />
@@ -1726,6 +1742,10 @@ export function App() {
                 onCheck={(step, i, c) => checkGuide(pkg.id, step, i, c)}
                 onCopy={copyText}
                 busy={busy}
+                onDelegate={(step, i) => setPieItem({ wp: pkg.id, step, index: i })}
+                onCancelPie={cancelPie}
+                canDelegate={idle && pkg.isCurrentBranch}
+                pieBusy={pieBusy}
                 changes={task.state === 'review' ? changes : null}
                 onGoCommit={goCommit}
               />
@@ -2261,6 +2281,11 @@ function GuideCards(p: {
   onCheck: (step: string, index: number, checked: boolean) => void;
   onCopy: (text: string) => void;
   busy: boolean;
+  /** pie 설정이 있는 항목의 [대신 맡기기] */
+  onDelegate: (step: string, index: number) => void;
+  onCancelPie: () => void;
+  canDelegate: boolean;
+  pieBusy: boolean;
   /** 이 CT의 현재 Git 변경 (before_commit 안내 카드에 에셋 감지 결과로 보여 줌) */
   changes?: ChangesView | null;
   /** [변경 검토하고 Commit]: 기존 Commit 영역으로 이동 */
@@ -2331,6 +2356,15 @@ function GuideCards(p: {
                         <span className="muted">기대 결과</span> {it.expected}
                       </div>
                       {it.restartEditor && <div className="warn-text">⟳ 에디터 종료 → 일반 빌드 → 에디터 재실행이 필요해요.</div>}
+                      {it.pie && !st.passed && !p.merged && (
+                        <div className="row">
+                          <button className="small" onClick={() => p.onDelegate(st.id, i)} disabled={p.busy || !st.due || !p.canDelegate || p.pieBusy} data-testid={`pie-open-${st.id}-${i}`}>
+                            대신 맡기기
+                          </button>
+                          <span className="faint">{p.pieBusy ? 'PIE 위임이 진행 중이에요.' : 'Claude나 Codex가 PIE를 실행해 결과를 보여 줘요.'}</span>
+                        </div>
+                      )}
+                      {it.pieRun && <PieResult wp={p.wp} step={st.id} index={i} run={it.pieRun} onCancel={p.onCancelPie} />}
                       <label className="check">
                         <input
                           type="checkbox"

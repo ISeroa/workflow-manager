@@ -31,10 +31,13 @@ Workflow Manager는 Electron, TypeScript, React, Vite, YAML로 구성하며 Git 
 - `src/core/drafts.ts`: Codex 응답 형식, 초안 → WP 파일 변환, 기준 Commit의 `.workflow`와 합친 로더 검사, 초안 저장
 - `src/core/design.ts`: 설계 대화와 초안 상태. 저장소에 쓰지 않는다 (등록은 `WorkflowService.designRegister`)
 - `src/core/review.ts`: CT 코드 검토의 지침·요청 본문(크기 제한 포함)·응답 형식과 해석. 시작 조건과 기록은 `WorkflowService.autoReview`, 연결은 설계와 같은 `CodexClient`를 쓰되 스레드는 따로 연다
+- `src/core/pie.ts`: PIE 위임 실행 한 번. 저장소 `.mcp.json`의 NarshaMCP에 앱이 직접 연결하고, 모델에는 정해진 `pie_*` 도구만 MCP로 내놓는다. 사전 확인, 모델을 부르기 전의 PIE 시작과 구성 확인, 앱이 시작한 PIE의 소유권과 정리, 근거 기록과 판정, 에디터 잠금을 맡는다
+- `src/core/pie-bridge.ts`: 모델 CLI가 stdio MCP 서버로 띄우는 중계. 앱의 파이프와 줄을 주고받기만 한다
+- `src/core/usage.ts`: Claude·Codex 사용량 응답을 같은 형식으로 바꾸고 만료를 판단한다. 조회는 `claude.ts`의 `claudeUsage`와 `CodexClient.usage`
 - `src/main/index.ts`: IPC, 창, 읽기 전용 Viewer, 종료 정책
 - `src/preload/index.ts`: `WfApi` 노출
 - `src/shared/types.ts`: 프로세스 사이 공유 타입
-- `src/renderer/App.tsx`, `Viewer.tsx`, `Conversation.tsx`, `Design.tsx`: 메인 UI, 로그·Diff Viewer, 작업 대화, 새 WP 설계
+- `src/renderer/App.tsx`, `Viewer.tsx`, `Conversation.tsx`, `Design.tsx`, `Pie.tsx`: 메인 UI, 로그·Diff Viewer, 작업 대화, 새 WP 설계, PIE 위임 창과 결과
 
 핵심 차단 조건은 Renderer 표시만 믿지 않고 `WorkflowService`에서도 다시 검사한다.
 
