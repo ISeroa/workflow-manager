@@ -386,9 +386,40 @@ const parts: Record<string, () => Promise<void>> = {
     await say('답이 늦은 요청');
     check('turn/start 시간 초과 → 이유 표시', /응답하지 않아요/.test(view().messages.at(-1)!.text));
     delete process.env.WF_CODEX_START_MS;
+    check('읽기 전용 세션에서는 hook도 끔', sent('thread/start').at(-1).params.config['features.hooks'] === false);
     const inits = sent('initialize').length;
     await say('초안');
     check('시간 초과 뒤에는 새 연결에서 같은 스레드로 이어감', sent('initialize').length === inits + 1 && view().messages.at(-1)!.role === 'codex' && !!view().files['package.yaml'] && sent('thread/start').length === 1);
+    // 앱을 다시 켠 뒤 이어받기가 잠깐 실패하는 상황
+    svc.dispose();
+    svc = new WorkflowService(new LocalStore(storeDir));
+    await svc.openRepo(repo);
+    const thread = svc.design.store.get(repo, id).threadId;
+    fs.writeFileSync(path.join(codexDir, 'resume-error'), 'server overloaded, try again');
+    await say('이어서');
+    check('일시적인 이어받기 실패는 새 대화로 바꾸지 않음', view().messages.at(-1)!.error === true && /overloaded/.test(view().messages.at(-1)!.text) && sent('thread/start').length === 1 && svc.design.store.get(repo, id).threadId === thread, view().messages.at(-1)!.text);
+    fs.rmSync(path.join(codexDir, 'resume-error'));
+    await say('다시');
+    check('다시 요청하면 같은 대화로 이어감', view().messages.at(-1)!.role === 'codex' && sent('turn/start').at(-1).params.threadId === thread && sent('thread/start').length === 1);
+  },
+
+  async pie() {
+    await setup();
+    const pie = { map: '/Game/LB/Maps/Lvl_Test-01', net_mode: 'listen_server', clients: 1, inputs: [], steps: ['기다린다'], expect: [{ on: 'server', text: 'Pawn이 있음' }] };
+    const solo = { ...pie, net_mode: 'standalone', clients: null, inputs: [{ id: 'move', action: '/Game/LB/IA_Move', value: { x: 1, y: null, z: null }, hold_ms: null }], expect: [{ on: 'standalone', text: '움직임' }] };
+    const guide = (...pies: unknown[]) => [{ gate: 'before_pr', ct: null, title: '확인', items: pies.map((p) => ({ target: null, action: 'PIE 확인', expected: '정상', restart_editor: false, pie: p })) }];
+    next({ mode: 'plan', plan: { editor_guide: guide(pie, solo, null) } });
+    await say('PIE 확인도 넣어 줘');
+    const y = view().files['editor-guide.yaml'];
+    const c = await svc.designCheck(id);
+    check('설계 초안의 pie를 앱이 읽는 형식으로 저장', !c.errors.length && y.split('pie:').length === 3 && !y.includes('null') && /hold_ms|inputs: \[\]/.test(y) === false, `${c.errors.join()} ${y}`);
+    check('지침과 응답 형식에 pie가 있음', /pie는 빼 달라는 요청이 없으면/.test(sent('thread/start').at(-1).params.developerInstructions) && JSON.stringify(sent('turn/start').at(-1).params.outputSchema).includes('net_mode'));
+    next({ mode: 'plan', plan: { editor_guide: guide(pie, null, null) } });
+    await say('다시');
+    check('재설계로 pie가 빠지면 알림', /pie\) 1개가 빠졌어요/.test(view().messages.at(-1)!.text) && view().messages.at(-1)!.error === true, view().messages.at(-1)!.text);
+    next({ mode: 'plan', plan: { editor_guide: guide(pie) } });
+    await say('한 번 더');
+    check('pie가 그대로면 알리지 않음', view().messages.at(-1)!.role === 'codex');
   },
 
   async codex() {
@@ -407,6 +438,7 @@ const parts: Record<string, () => Promise<void>> = {
     next({ mode: 'hang' });
     svc.designSend(id, '오래 걸리는 요청');
     await until(() => !!view().partial);
+    check('응답을 기다리는 설계를 앱 종료 확인에 알림', svc.design.runningTitles.join() === '뺄셈과 문자열 유틸' && !svc.activities.length);
     await expectError('응답 중에는 두 번 보낼 수 없음', () => svc.designSend(id, '또'), /응답하는 중/);
     await expectError('응답 중에는 초안을 고칠 수 없음', () => svc.design.edit(repo, id, { rev: view().rev, branch: 'feat/x' }), /응답하는 중/);
     svc.design.cancel(id);

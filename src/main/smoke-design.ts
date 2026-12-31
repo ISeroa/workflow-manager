@@ -1,6 +1,6 @@
 // 앱 안의 WP 설계 UI 스모크: scripts/smoke-design.mjs가 앱을 다시 켜며 WF_SMOKE_STEP별로 호출한다.
 // Codex는 fake-codex, Claude는 fake-claude (모델 호출 없음). 캡처 실패는 기능 실패와 따로 기록한다.
-import { app, type BrowserWindow } from 'electron';
+import { app, dialog, type BrowserWindow } from 'electron';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -126,6 +126,15 @@ export async function runDesignSmoke(win: BrowserWindow, service: WorkflowServic
       await waitFor('미리 보기', `${q('design-preview')} && ${settled}`);
       next({ mode: 'hang' });
       await say('오래 걸리는 요청');
+      await waitFor('응답 중', q('design-live'));
+      // 확인 창은 화면을 막으므로 [계속 실행]을 고른 것처럼 답하게 한다.
+      const asked: string[] = [];
+      const original = dialog.showMessageBoxSync;
+      dialog.showMessageBoxSync = ((_w: unknown, o: { detail?: string }) => (asked.push(o.detail ?? ''), 0)) as unknown as typeof dialog.showMessageBoxSync;
+      win.close();
+      await sleep(300);
+      dialog.showMessageBoxSync = original;
+      record('응답 중에 창을 닫으면 확인을 받음', !win.isDestroyed() && asked.length === 1 && /설계 응답/.test(asked[0]), asked.join());
       await click('design-cancel');
       await waitFor('취소 표시', `${q('design-note')} && ${settled}`);
       record('응답 취소', /취소했어요/.test(await text('design-note')));

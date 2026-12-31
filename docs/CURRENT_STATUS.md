@@ -1,13 +1,13 @@
 # Current Status
 
-기준: 2026-12-30, Asia/Seoul
+기준: 2027-01-01, Asia/Seoul
 
 ## 저장소 상태
 
 - 저장소: `D:\GameDevelop\workflow_manager`
 - 브랜치: `feat/codex-design-auto-resume`
 - 기능 변경은 Core, Electron/UI, 테스트 계층으로 나누어 Commit했다.
-- 원격의 같은 이름 브랜치에 Push했다. PR은 만들지 않았다.
+- 원격의 같은 이름 브랜치에 Push했다. PR #1(main 대상)이 열려 있다.
 - 보존된 단계별 patch는 메인 체크아웃에 다시 적용하지 않는다.
 
 ## 적용 완료
@@ -69,6 +69,8 @@ Codex 검토 요청 직전 재확인과 앱 여러 개의 중복 요청 방지 �
 
 PIE 위임 Commit `337ed23` 기준 실행 (`pie`·`guide`는 2026-12-30, 나머지는 2027-01-01): `typecheck` 통과, `e2e:pie` 108/108, `e2e:guide` 74/74, `e2e:review` 72/72, `e2e:codex` 109/109, `e2e:resume` 59/59, `e2e:retry` 31/31, `e2e:followup` 44/44, `e2e:isolation` 13/13, `e2e:rebase` 74/74, `e2e:stack` 83/83, `e2e:complete` 28/28, `e2e:prtitle` 20/20, `smoke:pie` 31/31, `smoke:guide` 28/28, `smoke:followup` 29/29, `smoke:ui` 15/15, `smoke:review` 14/14, `smoke:resume` 12/12, `smoke:design` 16/16, `smoke:view` 61/61, `smoke:rebase` 17/17, `smoke:complete` 13/13, `smoke:stack` 9/9, `smoke:recovery` 8/8, `smoke:prtitle` 7/7, `smoke:settings` 14/14, `smoke:doctor` 10/10. 실제 Claude를 부르는 `npm run e2e`는 실행하지 않았다. E2E를 4개씩 겹쳐 돌리면 과부하로 실패할 수 있다.
 
+PR #1 코드 검토에서 찾은 14건을 고친 뒤 실행 (2027-01-01): `typecheck` 통과, `e2e:pie` 121/121, `e2e:codex` 117/117, `e2e:review` 85/85, `e2e:resume` 61/61, `e2e:guide` 74/74, `e2e:rebase` 74/74, `e2e:stack` 83/83, `e2e:complete` 28/28, `e2e:followup` 44/44, `e2e:retry` 31/31, `e2e:isolation` 13/13, `e2e:prtitle` 20/20, `smoke:pie` 33/33, `smoke:design` 17/17, `smoke:review` 15/15, 나머지 smoke 12종 통과.
+
 실제 CLI와는 모델을 부르지 않는 범위만 확인했다 (Claude Code 2.1.341, codex-cli 0.180.0): 사용량 조회, 제한된 PIE 도구 서버 연결, 가짜 에디터를 쓴 Codex의 도구 호출.
 
 전체 회귀 뒤 fake Claude `EFTYPE` 제거를 적용했고 `typecheck`, `e2e:isolation`, `smoke:doctor`를 다시 통과했다.
@@ -89,6 +91,7 @@ PIE 위임 Commit `337ed23` 기준 실행 (`pie`·`guide`는 2026-12-30, 나머�
   - 에디터를 켠 뒤 첫 PIE는 네 번 중 세 번 `PIE_MAP_QUERY_FAILED`로 실패했다. 그래서 앱이 모델을 부르기 전에 PIE를 열어 확인하고, 이 오류면 한 번 더 열게 했다. 세 번째 실패 때 `stop_play`가 10초 시간 초과로 돌아와 다시 열지 못해, 이제 종료 응답이 시간을 넘기면 PIE가 끝났는지 최대 30초 확인한 뒤 다시 연다. 고친 뒤 새로 켠 에디터에서는 첫 PIE가 한 번에 열려 **다시 여는 경로는 가짜 에디터로만 확인했다**
   - 시험에서 찾아 고친 것: PIE 시작과 로그 조회의 인자 이름, 결과 뒤에 붙는 안내 문장, 구성 확인 실패 뒤 정리, 투명하게 저장되던 캡처, 어느 창인지 모르는 캡처를 한쪽의 근거로 기록하던 것
   - 남은 확인: 멀티플레이 입력 방법, 실제 에디터에서 첫 PIE 실패 뒤 다시 열기, 실제 에디터에서 취소, NavMesh 상태. LB 작업 브랜치의 editor-guide에는 아직 `pie` 설정이 없다
+- 검토 뒤 고친 것 중 실제 환경에서 남은 확인: Codex 설계 응답 형식에 넣은 `pie`를 실제 서버가 받는지, 읽기 전용 세션에서 `features.hooks`를 끄면 사용자의 hook이 실행되지 않는지, PIE가 닫히는 중에 기다렸다가 다시 여는지
 - 실제 LB에서 WP 등록부터 첫 CT 빌드까지
 - 별도 승인 후 실제 GitHub PR·Merge 통합 검증
 - 앱 밖에서 시작한 Rebase

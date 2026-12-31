@@ -7,7 +7,7 @@ import path from 'node:path';
 import { lockEditor, PieSession, resolveNarsha } from '../src/core/pie.js';
 import { WorkflowService } from '../src/core/service.js';
 import { LocalStore } from '../src/core/store.js';
-import { claudeEventUsage, claudeQueryUsage, codexUsage, usageView } from '../src/core/usage.js';
+import { claudeEventUsage, claudeQueryUsage, codexUsage, mergeUsage, usageView } from '../src/core/usage.js';
 import { loadWorkflow } from '../src/core/workflow.js';
 import type { PieModel } from '../src/shared/types.js';
 import { check, expectError, part, runParts, sleep, until } from './e2e-parts.js';
@@ -89,7 +89,13 @@ const parts: Record<string, () => Promise<void>> = {
     const spec = w1.packages[0].editorGuide![0].items[0].pie;
     check('pie 설정 읽기', w1.errors.length === 0 && spec?.map === '/Game/LB/Maps/Lvl_GameplayTest' && spec.clients === 1 && spec.expect[1].on === 'client1' && spec.inputs[0].value.x === 1, w1.errors.join());
     check('자연어에 PIE가 있어도 설정이 없으면 맡길 수 없음', !w1.packages[0].editorGuide![0].items[1].pie);
+    for (const p of ['/Game/LB/Maps/Lvl_Test-01', '/Game/던전/Lvl_시험장']) {
+      const w = load(PIE_GUIDE.replace('map: /Game/LB/Maps/Lvl_GameplayTest\n          net', `map: ${p}\n          net`));
+      check(`Unreal이 허용하는 맵 경로: ${p}`, !w.errors.length && w.packages[0].editorGuide![0].items[0].pie?.map === p, w.errors.join());
+    }
     const bad: [string, string, string, RegExp][] = [
+      ['상위 폴더로 나가는 경로', 'map: /Game/LB/Maps/Lvl_GameplayTest\n          net', 'map: /Game/../Engine/Maps/Entry\n          net', /맵 경로/],
+      ['빈 폴더 이름', 'map: /Game/LB/Maps/Lvl_GameplayTest\n          net', 'map: /Game//Lvl_A\n          net', /맵 경로/],
       ['맵 경로', 'map: /Game/LB/Maps/Lvl_GameplayTest\n          net', 'map: Lvl_GameplayTest\n          net', /맵 경로/],
       ['네트워크 모드', 'net_mode: listen_server', 'net_mode: lan', /net_mode/],
       ['클라이언트 수', 'clients: 1', 'clients: 9', /clients/],
@@ -116,6 +122,20 @@ const parts: Record<string, () => Promise<void>> = {
     check('utilization·resetsAt이 없는 이벤트는 확인 불가', usageView(bare, now, false).state === 'none' && bare.windows[0].remaining === undefined);
     const rej = claudeEventUsage({ status: 'rejected', rateLimitType: 'five_hour', resetsAt: now / 1000 + 60 }, now)!;
     check('한도 도달은 초기화 전까지만', usageView(rej, now, false).limited && !usageView(rej, now + 120_000, false).limited);
+    const both = claudeEventUsage({ status: 'rejected', rateLimitType: 'five_hour', unifiedWindows: { five_hour: { utilization: 1, resetsAt: now / 1000 + 60 }, seven_day: { utilization: 0.4, resetsAt: now / 1000 + 86_400 } } }, now)!;
+    check('찬 구간이 초기화되면 다른 구간이 남아도 도달이 아님', usageView(both, now, false).limited && !usageView(both, now + 120_000, false).limited);
+    const hidden = codexUsage({ ordinaryUsageAllowed: false, rateLimits: { primary: { usedPercent: 50, resetsAt: now / 1000 + 60 }, secondary: { usedPercent: 10, resetsAt: now / 1000 + 86_400 } } }, now);
+    check('찬 구간을 모르면 한 구간이 초기화될 때까지만 도달', usageView(hidden, now, false).limited && !usageView(hidden, now + 120_000, false).limited);
+    const asked = { ...claudeQueryUsage([{ kind: 'session', percent: 68, resets_at: new Date(now + 60_000).toISOString() }, { kind: 'weekly_all', percent: 10, resets_at: new Date(now + 86_400_000).toISOString() }], now - 1000), account: 'a' };
+    const event = (o: object, account = 'a') => claudeEventUsage({ status: 'allowed', rateLimitType: 'five_hour', ...o }, now, account)!;
+    const kept = mergeUsage(asked, event({ resetsAt: now / 1000 + 60 }));
+    check('비율이 없는 알림은 조회한 값을 지우지 않고 원래 시각을 남김', kept.windows.length === 2 && kept.windows[0].remaining === 32 && kept.windows[0].at === now - 1000 && kept.windows[1].remaining === 90 && kept.windows[1].at === now - 1000, JSON.stringify(kept));
+    const newer = mergeUsage(asked, event({ utilization: 0.8, resetsAt: now / 1000 + 60 }));
+    check('알림의 새 비율이 앞섬', newer.windows[0].remaining === 20 && newer.windows[0].at === undefined);
+    check('새 구간에는 예전 비율을 쓰지 않음', mergeUsage(asked, event({ resetsAt: now / 1000 + 18_000 })).windows[0].remaining === undefined);
+    const hit = mergeUsage(asked, event({ status: 'rejected', resetsAt: now / 1000 + 60 }));
+    check('한도 도달 알림이면 예전 남은 비율을 쓰지 않음', hit.limited && hit.windows[0].remaining === undefined && !usageView(hit, now + 120_000, false).limited);
+    check('다른 계정의 값과는 합치지 않음', mergeUsage(asked, event({}, 'b')).windows.length === 1);
     const cx = codexUsage({ rateLimits: { primary: { usedPercent: 66, windowDurationMins: 300, resetsAt: now / 1000 + 60 }, secondary: { usedPercent: 10, windowDurationMins: null, resetsAt: null } } }, now);
     check('Codex는 돌아온 구간만 표시', cx.windows.length === 2 && cx.windows[0].remaining === 34 && /구간 확인 불가/.test(cx.windows[1].label) && cx.windows[1].resetsAt === undefined);
     check('Codex 한도 도달', codexUsage({ rateLimits: { primary: { usedPercent: 100 }, rateLimitReachedType: 'rate_limit_reached' } }, now).limited);
@@ -207,7 +227,7 @@ const parts: Record<string, () => Promise<void>> = {
     r = await go('claude', [['pie_capture', {}], report([['c1', 'pass', ['e2']], ['c2', 'pass', ['e2']]])]);
     check('서버와 클라이언트가 있으면 캡처만으로는 통과가 아님', r.status === 'unknown' && r.conditions.every((c) => c.result === 'unknown'));
     reset();
-    r = await go('codex', [['pie_wait', { side: 'server', type: 'tag_active', actor_path: 'P', tag: 'A.B' }], ['pie_wait', { side: 'client1', type: 'seconds_elapsed', seconds: 1 }], report([['c1', 'pass', ['e2']], ['c2', 'pass', ['e3']]])]);
+    r = await go('codex', [['pie_wait', { side: 'server', type: 'actor_property_equals', actor_path: 'P', property: 'bReady', value: true }], ['pie_wait', { side: 'client1', type: 'seconds_elapsed', seconds: 1 }], report([['c1', 'pass', ['e2']], ['c2', 'pass', ['e3']]])]);
     check('맞지 않은 조건과 단순 대기는 통과가 아님', r.status === 'unknown' && r.conditions.every((c) => c.result === 'unknown'));
     reset();
     r = await go('claude', obs);
@@ -225,6 +245,7 @@ const parts: Record<string, () => Promise<void>> = {
     r = await go('claude', [
       ['pie_start', {}],
       ['execute_python', { code: 'x' }],
+      ['pie_wait', { side: 'standalone', type: 'tag_active', actor_path: 'P', tag: 'A.B' }],
       ['pie_input', { side: 'standalone', input: 'quit' }],
       ['pie_input', { side: 'standalone', input: 'attack', action_path: '/Game/X' }],
       ['pie_attributes', { side: 'client2', attributes: ['Health'] }],
@@ -232,7 +253,7 @@ const parts: Record<string, () => Promise<void>> = {
       report([['c1', 'pass', ['e99']]]),
     ]);
     const calls = model().slice(1);
-    check('허용하지 않은 도구·입력·인자·근거는 거절', calls.map((c) => c.isError).join() === 'true,true,true,true,true,true,true' && !editorCalls().includes('inject_input_action'), calls.map((c) => c.text?.slice(0, 20)).join(' | '));
+    check('허용하지 않은 도구·입력·인자·근거는 거절', calls.map((c) => c.isError).join() === 'true,true,true,true,true,true,true,true' && !editorCalls().includes('inject_input_action'), calls.map((c) => c.text?.slice(0, 20)).join(' | '));
   },
 
   async editor() {
@@ -271,13 +292,15 @@ const parts: Record<string, () => Promise<void>> = {
     r = await go('claude');
     check('에디터가 바빠 구성을 읽지 못해도 그 PIE를 정리', r.status === 'unknown' && !editor().pie && !r.cleanup && /다시 맡기세요/.test(r.reason ?? ''), r.reason);
     check('두 번 다 실패하면 모델 요청 0회', requests() === 'claude 0 codex 0' && editorCalls().filter((o) => o === 'play_in_editor').length === 2 && /모델은 부르지 않았어요/.test(r.reason ?? '') && r.conditions.every((c) => c.result === 'unknown'), requests());
-    for (const [name, how] of [['NarshaMCP가 스스로 끝낸 경우', { startEnds: true }], ['PIE가 남은 경우', { startLeaves: true }], ['종료 응답이 시간을 넘긴 경우', { startLeaves: true, stopSlow: true }]] as const) {
+    for (const [name, how] of [['NarshaMCP가 스스로 끝낸 경우', { startEnds: true }], ['PIE가 남은 경우', { startLeaves: true }], ['종료 응답이 시간을 넘긴 경우', { startLeaves: true, stopSlow: true }], ['스스로 끝낸 PIE가 아직 닫히는 중인 경우', { startClosing: 1500 }]] as const) {
       reset({}, { startError: 'PIE_MAP_QUERY_FAILED', startErrorTimes: 1, ...how });
       r = await go('codex', [['pie_attributes', { side: 'server', attributes: ['Health'] }], ['pie_attributes', { side: 'client1', attributes: ['Health'] }], report([['c1', 'pass', ['e3']], ['c2', 'pass', ['e4']]])]);
       check(`첫 PIE만 시간 초과면 한 번 더 열고 맡김: ${name}`, r.status === 'pass' && !r.evidence[0].ok && r.evidence[1].ok && requests() === 'claude 0 codex 1' && editorCalls().filter((o) => o === 'play_in_editor').length === 2 && !editor().pie && !r.cleanup, r.reason);
     }
+    process.env.WF_PIE_STOP_MS = '1000';
     reset({}, { startError: 'PIE_MAP_QUERY_FAILED', startUser: true });
     r = await go('codex');
+    delete process.env.WF_PIE_STOP_MS;
     check('그 사이 사용자가 PIE를 시작했으면 다시 열지도 끄지도 않음', r.status === 'unknown' && editor().pie?.by === 'user' && editorCalls().filter((o) => o === 'play_in_editor').length === 1 && !editorCalls().includes('stop_play') && requests() === 'claude 0 codex 0', r.reason);
     reset({}, { startError: 'PIE_MAP_QUERY_FAILED', startLeaves: true, logFail: true });
     r = await go('codex');
@@ -373,6 +396,30 @@ const parts: Record<string, () => Promise<void>> = {
     await until(() => !!editor().pie);
     await svc.switchBranch('main');
     check('브랜치를 바꾸면 위임을 멈추고 정리', !editor().pie && !svc.activities.some((a) => a.kind === 'pie'));
+
+    await svc.switchBranch('feat/wp-t3st-math-utils');
+    g('push', '-q', '-u', 'origin', 'HEAD');
+    g('switch', '-q', 'main');
+    fs.writeFileSync(path.join(repo, 'base.txt'), 'x');
+    g('add', 'base.txt');
+    g('commit', '-qm', 'base');
+    g('push', '-q', 'origin', 'main');
+    g('switch', '-q', 'feat/wp-t3st-math-utils');
+    // 추적하지 않는 안내 파일이 있으면 Rebase할 수 없어 Commit해 둔다.
+    g('add', '-A');
+    if (g('status', '--porcelain')) g('commit', '-qm', 'guide');
+    reset({}, { stopSlow: true });
+    put(modelDir, 'hold', '');
+    put(modelDir, 'script.json', obs);
+    await svc.pieStart(WP, 'E01', 0, 'codex');
+    await until(() => !!editor().pie);
+    const plan = await svc.rebasePlan(WP);
+    const rebasing = svc.rebaseStart(WP, { headHash: plan.headHash, baseHash: plan.baseHash });
+    await until(() => editorCalls().includes('stop_play'));
+    await svc.snapshot(); // PIE 정리를 기다리는 동안의 새로고침
+    const rb = await rebasing;
+    const rr = svc.store.getRebase(repo);
+    check('PIE 정리를 기다리는 동안 새로고침해도 Rebase 기록이 남음', rb.status === 'done' && (rb.rewritten ?? 0) > 0 && !!rr?.doneHead && !!rr.doneBefore?.['CT-001'] && !editor().pie, plan.blockers.join() || rb.message);
 
     delete process.env.WF_NARSHA_EXE;
     await expectError('가짜 실행기가 없으면 실제 에디터로 넘어가지 않음', () => resolveNarsha(repo), /실제 에디터 연결을 막았어요/);

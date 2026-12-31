@@ -64,7 +64,7 @@ import { anchorMergedInto, backupBranchName, resolveParentRef } from './stack.js
 import { LocalStore, type CodexReviewRecord, type ParentPrRecord, type PieRunRecord, type PrLinkRecord, type ResumeWait, type SessionRecord, type StackRecord } from './store.js';
 import { commitsIn, gitOpState, isAncestor, patchEquivalent, pushWithLease, revParse, runRebase } from './rebase.js';
 import { claudePieArgs, lockEditor, PIE_INSTRUCTIONS, PIE_SERVER, PieHost, piePrompt, PieSession } from './pie.js';
-import { accountKey, claudeEventUsage, claudeQueryUsage, codexUsage, usageView } from './usage.js';
+import { accountKey, claudeEventUsage, claudeQueryUsage, codexUsage, mergeUsage, usageView } from './usage.js';
 import { detectUnreal } from './unreal.js';
 import { treeFingerprint, treeState, VerifyRun, type TreeState } from './verify.js';
 import { loadWorkflow, type GuideStep, type PackageDef, type TaskDef, type VerifyItem, type Workflow } from './workflow.js';
@@ -374,7 +374,7 @@ export class WorkflowService extends EventEmitter {
     const root = this.requireRoot();
     const wf = this.reload();
     const gitOp = await gitOpState(root);
-    await this.reconcileRebase(root, gitOp);
+    await this.reconcileRebase(root);
     if (!this.claudeExe && !this.claudeError) {
       try {
         this.claudeExe = resolveClaudeExe();
@@ -1350,6 +1350,14 @@ export class WorkflowService extends EventEmitter {
   }
 
   /** 앱을 끝낼 때 타이머를 정리한다. 예약은 저장돼 있어 다음 실행에서 다시 확인한다. */
+  /** 앱을 끄기 전에 기다릴 정리. 먼저 새 실행(예약 재개·자동 검토)을 막고, 앱이 시작한 PIE를 끝낸다. 예약은 남아 다음 실행에서 이어간다. */
+  async prepareQuit(): Promise<void> {
+    this.disposed = true;
+    clearTimeout(this.resumeTimer);
+    this.resumeTimer = undefined;
+    await this.stopPie('앱을 꺼 PIE 위임을 멈췄어요.');
+  }
+
   dispose() {
     this.disposed = true;
     this.stopReview('앱을 꺼 검토를 중단했어요.');
@@ -1625,24 +1633,51 @@ export class WorkflowService extends EventEmitter {
     this.stopReview('검토를 취소했어요.');
   }
 
+  /** 결과 없이 끝난 검토인지. 다른 앱 창이 아직 검토 중이면 끝난 것이 아니다. */
+  private reviewEnded(v: CodexReviewRecord): boolean {
+    if (v.status !== 'running') return v.status === 'error' || v.status === 'cancelled';
+    if (this.reviewing?.id === v.id) return false;
+    // 꺼진 앱의 번호를 다른 프로그램이 이어 쓸 수 있어, 오래된 기록은 끝난 것으로 본다.
+    if (!v.pid || v.pid === process.pid || Date.now() - Date.parse(v.startedAt) > 60 * 60_000) return true;
+    try {
+      process.kill(v.pid, 0);
+      return false;
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === 'ESRCH';
+    }
+  }
+
+  /** 결과를 받지 못한 검토를 같은 내용으로 다시 요청한다. 사용자가 고를 때만 부르며, 누를 때마다 요청은 한 번이다. */
+  async retryCodexReview(wp: string, ct: string): Promise<void> {
+    const root = this.requireRoot();
+    this.requireIdle();
+    const { view } = await this.review(wp, ct);
+    this.requireIdle();
+    if (!view.codexReview?.canRetry) throw new UserError('다시 요청할 수 있는 Codex 검토가 없어요. 변경이나 검증 결과가 바뀌었으면 검증을 다시 실행하세요.');
+    void this.autoReview(root, wp, ct, view.fingerprint, true);
+  }
+
   /**
    * 자동 검증이 통과한 직후 부른다. 선택한 실행이고 Claude가 정상 종료했으며, 같은 실행·같은 내용의 요청을 아직 보내지 않았을 때만 시작한다.
    * 요청을 보내기 직전에 대상과 검증 결과가 그대로인지 다시 확인하고, 여러 앱이 겹치면 하나만 보낸다.
    * 결과를 보여 주기만 한다. 실패해도 변경과 검증 결과는 건드리지 않는다.
    */
-  private async autoReview(root: string, wp: string, ct: string, fingerprint: string): Promise<void> {
+  private async autoReview(root: string, wp: string, ct: string, fingerprint: string, retry = false): Promise<void> {
     const rec = this.store.getSession(root, wp, ct);
     if (!rec?.codexReview || rec.lastOutcome !== 'success' || this.disposed) return;
     const prev = rec.review;
     const found = this.find(wp, ct);
     const contract = this.reviewContract(root, found.pkg, found.task);
-    if (prev && prev.run === rec.runs && prev.fingerprint === fingerprint && prev.contract === contract && (!prev.unsent || this.reviewing?.id === prev.id)) return;
+    const same = prev && prev.run === rec.runs && prev.fingerprint === fingerprint && prev.contract === contract;
+    // 결과를 받지 못한 요청은 사용자가 직접 고를 때만 다시 보낸다.
+    if (retry ? !same || !this.reviewEnded(prev) : same && (!prev.unsent || this.reviewing?.id === prev.id)) return;
+    const attempt = same ? (prev.attempt ?? 0) + (retry && !prev.unsent ? 1 : 0) : 0;
     this.stopReview('새 내용을 검토하려고 중단했어요.');
     const r: NonNullable<WorkflowService['reviewing']> = { root, wp, ct, id: crypto.randomUUID(), abort: new AbortController() };
-    const key = [repoKey(root), wp, ct, rec.sessionId, String(rec.runs), fingerprint, contract];
+    const key = [repoKey(root), wp, ct, rec.sessionId, String(rec.runs), fingerprint, contract, ...(attempt ? [`retry-${attempt}`] : [])];
     this.reviewing = r;
     // 여기까지 비동기 작업이 없어 같은 내용의 검토가 겹쳐 시작되지 않는다.
-    this.store.setSession(root, wp, ct, { ...rec, review: { id: r.id, run: rec.runs, fingerprint, contract, unsent: true, status: 'running', startedAt: new Date().toISOString() } });
+    this.store.setSession(root, wp, ct, { ...rec, review: { id: r.id, run: rec.runs, fingerprint, contract, attempt: attempt || undefined, pid: process.pid, unsent: true, status: 'running', startedAt: new Date().toISOString() } });
     r.actId = this.beginActivity({ kind: 'review', label: 'Codex 코드 검토 중', wp, target: ct, cancellable: true });
     try {
       const { view } = await this.review(wp, ct);
@@ -1699,8 +1734,12 @@ export class WorkflowService extends EventEmitter {
     if (v && v.status !== 'skipped') {
       const fresh = v.fingerprint === tree.fingerprint && v.contract === this.reviewContract(root, pkg, task);
       const at = v.finishedAt ?? v.startedAt;
-      if (v.status === 'running' && this.reviewing?.id !== v.id) return { status: 'error', fresh, reason: '검토를 마치기 전에 앱이 꺼졌어요.', at };
-      return { status: v.status, fresh, reason: v.error, summary: v.summary, findings: v.findings, binaries: v.binaries, at };
+      const canRetry = (fresh && verify.passed && !!rec!.codexReview && rec!.lastOutcome === 'success' && v.run === rec!.runs && this.reviewEnded(v)) || undefined;
+      if (v.status === 'running' && this.reviewing?.id !== v.id) {
+        if (!this.reviewEnded(v)) return { status: 'waiting', fresh, reason: '다른 앱 창에서 검토하고 있어요. 결과는 그 창에서 확인하세요.', at };
+        return { status: 'error', fresh, reason: '검토를 마치기 전에 앱이 꺼졌어요.', at, canRetry };
+      }
+      return { status: v.status, fresh, canRetry, reason: v.error, summary: v.summary, findings: v.findings, binaries: v.binaries, at };
     }
     if (!rec?.codexReview) return undefined;
     const because = (reason: string, status: 'waiting' | 'skipped' = 'skipped'): CodexReviewView => ({ status, fresh: true, reason });
@@ -2190,8 +2229,9 @@ export class WorkflowService extends EventEmitter {
 
     // Rebase 전 완료 CT와 근거 해시. Rebase 후 근거를 잃은 CT를 찾는 데 쓴다.
     const doneBefore = Object.fromEntries([...(await deriveDone(root, pkg, this.wf!.project))].map(([ct, d]) => [ct, d.hash]));
-    this.store.setRebase(root, { wp, branch, origHead: head, onto: base, startedAt: new Date().toISOString(), remoteHash, doneBefore });
     return this.gitTask('rebase', 'Rebase 중', { wp, detail: `${branch} ← ${remote}/${pkg.base}` }, async () => {
+      // PIE 정리를 기다린 뒤에 남긴다. 먼저 남기면 그 사이의 새로고침이 끝난 Rebase로 보고 지운다.
+      this.store.setRebase(root, { wp, branch, origHead: head, onto: base, startedAt: new Date().toISOString(), remoteHash, doneBefore });
       const r = await runRebase(root, ['--no-autostash', '--no-autosquash', base]);
       return this.afterRebaseCommand(root, r);
     });
@@ -2221,11 +2261,11 @@ export class WorkflowService extends EventEmitter {
     this.store.setStack(root, wp, { ...stack, backups: [...stack.backups, backup], updatedAt: now });
 
     const doneBefore = Object.fromEntries([...(await deriveDone(root, pkg, this.wf!.project))].map(([ct, d]) => [ct, d.hash]));
-    this.store.setRebase(root, { wp, branch: pkg.branch, origHead: head, onto, startedAt: now, remoteHash: plan.remoteHash, doneBefore, mode, upstream: anchor, backup });
     const label = mode === 'parent' ? 'Update from Parent' : 'Rebase onto Target';
-    return this.gitTask('rebase', `${label} 중`, { wp, detail: `${pkg.branch} → ${plan.baseRef}` }, async () =>
-      this.afterRebaseCommand(root, await runRebase(root, ['--no-autostash', '--no-autosquash', '--onto', onto, anchor, pkg.branch])),
-    );
+    return this.gitTask('rebase', `${label} 중`, { wp, detail: `${pkg.branch} → ${plan.baseRef}` }, async () => {
+      this.store.setRebase(root, { wp, branch: pkg.branch, origHead: head, onto, startedAt: now, remoteHash: plan.remoteHash, doneBefore, mode, upstream: anchor, backup });
+      return this.afterRebaseCommand(root, await runRebase(root, ['--no-autostash', '--no-autosquash', '--onto', onto, anchor, pkg.branch]));
+    });
   }
 
   /** 사용자가 외부 에디터에서 충돌을 해결·스테이징한 뒤 계속한다. 편집기를 띄우지 않는다. */
@@ -2318,10 +2358,13 @@ export class WorkflowService extends EventEmitter {
   }
 
   /** 앱이 꺼져 있는 동안 끝나거나 취소된 Rebase를 실제 Git 상태로 정리한다. */
-  private async reconcileRebase(root: string, op: GitOpState) {
+  private async reconcileRebase(root: string) {
     const rec = this.store.getRebase(root);
-    if (!rec || rec.doneHead || op.kind === 'rebase') return;
-    const [branch, head] = await Promise.all([currentBranch(root), headHash(root)]);
+    // 이 앱이 Rebase하는 중이면 그 작업이 기록을 마무리한다.
+    if (!rec || rec.doneHead || this.gitBusy) return;
+    const [op, branch, head] = await Promise.all([gitOpState(root), currentBranch(root), headHash(root)]);
+    // 읽는 사이 시작했거나 끝난 Rebase의 기록은 건드리지 않는다.
+    if (op.kind === 'rebase' || this.gitBusy || this.store.getRebase(root)?.startedAt !== rec.startedAt || this.store.getRebase(root)?.doneHead) return;
     if (branch === rec.branch && head !== rec.origHead && (await isAncestor(root, rec.onto, head))) await this.finishRebase(root);
     else this.store.setRebase(root, undefined);
   }
@@ -2690,7 +2733,7 @@ export class WorkflowService extends EventEmitter {
 
   private noteClaudeLimit(info: Record<string, unknown>) {
     const rec = claudeEventUsage(info, Date.now(), this.claudeAccount);
-    if (rec) this.store.setUsage('claude', rec);
+    if (rec) this.store.setUsage('claude', mergeUsage(this.store.getUsage('claude'), rec));
   }
 
   /** 모델별 로그인 상태와 사용량. 모델 요청을 보내지 않고, 얻지 못하면 마지막으로 확인한 값을 그렇다고 표시해 돌려준다. */

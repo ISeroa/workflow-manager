@@ -76,6 +76,13 @@ export async function runPieSmoke(win: BrowserWindow, service: WorkflowService) 
       await click('pie-shot-e5');
       await waitFor('캡처 표시', `${q('pie-result-E01-0')}.querySelector('img')?.naturalWidth > 0`);
       record('캡처 보기', true);
+      const first = await js<string>(`${q('pie-evidence-E01-0')}.textContent`);
+      await click('pie-open-E01-0');
+      await waitFor('확인 창', q('pie-dialog'));
+      await pick('claude');
+      await click('pie-start');
+      await waitFor('두 번째 결과', `${status('통과')} && ${q('pie-evidence-E01-0')}?.textContent !== ${JSON.stringify(first)} && /근거 6개/.test(${q('pie-result-E01-0')}.textContent)`);
+      record('다시 실행하면 이전 캡처를 보여 주지 않음', !(await js<boolean>(`!!${q('pie-result-E01-0')}.querySelector('img')`)));
       await shot('pass', 'pie-result-E01-0');
       await click('guide-check-E01-0');
       await waitFor('직접 체크', `${q('guide-check-E01-0')}.checked && /미확인 1\\/2/.test(${q('guide-status-E01')}.textContent)`);

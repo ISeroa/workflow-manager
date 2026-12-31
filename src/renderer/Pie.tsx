@@ -14,7 +14,7 @@ function clock(v: number | string): string {
 const windowText = (w: UsageWindow) =>
   w.expired
     ? `${w.label} 확인 불가 · 초기화 시각이 지났어요`
-    : `${w.label} ${w.remaining === undefined ? '남은 비율 확인 불가' : `${w.remaining}% 남음`} · ${w.resetsAt === undefined ? '초기화 시각 확인 불가' : `${clock(w.resetsAt)} 초기화`}`;
+    : `${w.label} ${w.remaining === undefined ? '남은 비율 확인 불가' : `${w.remaining}% 남음`} · ${w.resetsAt === undefined ? '초기화 시각 확인 불가' : `${clock(w.resetsAt)} 초기화`}${w.at === undefined ? '' : ` · ${clock(w.at)}에 확인한 값`}`;
 
 const LOGIN = { in: '로그인됨', out: '로그인 필요', unknown: '로그인 확인 불가' };
 const STATE = { now: { cls: 'done', text: '최신 값' }, last: { cls: 'warn', text: '마지막 확인 값' }, none: { cls: 'pending', text: '확인 불가' } };

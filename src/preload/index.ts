@@ -16,6 +16,7 @@ const api: WfApi = {
   changes: (wp, ct) => ipcRenderer.invoke('wf:changes', wp, ct),
   verify: (wp, scope) => ipcRenderer.invoke('wf:verify', wp, scope),
   cancelVerify: () => ipcRenderer.invoke('wf:cancelVerify'),
+  retryCodexReview: (wp, ct) => ipcRenderer.invoke('wf:retryCodexReview', wp, ct),
   cancelCodexReview: () => ipcRenderer.invoke('wf:cancelCodexReview'),
   commit: (wp, ct, req) => ipcRenderer.invoke('wf:commit', wp, ct, req),
   fetch: () => ipcRenderer.invoke('wf:fetch'),

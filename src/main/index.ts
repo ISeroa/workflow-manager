@@ -137,6 +137,7 @@ function registerIpc() {
   handle('wf:changes', (_e, wp: string, ct: string) => wrap(() => service.changes(wp, ct)));
   handle('wf:verify', (_e, wp: string, scope: string) => wrap(async () => (await service.verify(wp, scope), null)));
   handle('wf:cancelVerify', () => wrap(() => (service.cancelVerify(), null)));
+  handle('wf:retryCodexReview', (_e, wp: string, ct: string) => wrap(async () => (await service.retryCodexReview(String(wp), String(ct)), null)));
   handle('wf:cancelCodexReview', () => wrap(() => (service.cancelCodexReview(), null)));
   handle('wf:commit', (_e, wp: string, ct: string, req: CommitRequest) => wrap(() => service.commit(wp, ct, req)));
   handle('wf:fetch', () => wrap(async () => (await service.fetch(), null)));
@@ -319,13 +320,17 @@ function createWindow() {
 
 /**
  * 본창 종료 정책: 실행 중인 작업을 조용히 잃지 않는다.
- * - Claude·검증·Codex 검토·PIE 위임: 확인을 받고, 종료를 고르면 중단한 뒤 닫는다 (기록·로그는 남는다).
+ * - Claude·검증·Codex 검토·설계 응답·PIE 위임: 확인을 받고, 종료를 고르면 중단한 뒤 닫는다 (기록·로그는 남는다).
  * - Commit·Push 등 Git 작업: 도중에 끊으면 저장소가 어중간해질 수 있어 끝날 때까지 닫지 않는다.
  */
 function confirmCloseWithWork(w: BrowserWindow): boolean {
   const acts = service.activities;
-  if (!acts.length) return true;
-  const lines = acts.map((a) => `· ${a.label}${a.wp ? ` (${a.wp}${a.target ? ` / ${a.target}` : ''})` : ''}`).join('\n');
+  const designs = service.design.runningTitles;
+  if (!acts.length && !designs.length) return true;
+  const lines = [
+    ...acts.map((a) => `· ${a.label}${a.wp ? ` (${a.wp}${a.target ? ` / ${a.target}` : ''})` : ''}`),
+    ...designs.map((t) => `· Codex 설계 응답 받는 중 (${t})`),
+  ].join('\n');
   const git = acts.filter((a) => !a.cancellable);
   if (git.length) {
     dialog.showMessageBoxSync(w, {
@@ -341,7 +346,7 @@ function confirmCloseWithWork(w: BrowserWindow): boolean {
     type: 'warning',
     title: 'Workflow Manager',
     message: '실행 중인 작업이 있어요. 앱을 닫으면 작업을 중단해요.',
-    detail: `${lines}\n\n중단해도 Claude 세션 기록과 로그는 남고, 다음에 변경을 검토하거나 추가 작업을 지시할 수 있어요.`,
+    detail: `${lines}\n\n${acts.length ? '중단해도 Claude 세션 기록과 로그는 남고, 다음에 변경을 검토하거나 추가 작업을 지시할 수 있어요.' : ''}${designs.length ? `${acts.length ? '\n' : ''}받는 중인 설계 응답은 사라지고, 지금까지의 대화와 초안은 남아요.` : ''}`,
     buttons: ['계속 실행 (닫지 않음)', '중단하고 닫기'],
     defaultId: 0,
     cancelId: 0,
@@ -381,7 +386,7 @@ app.whenReady().then(async () => {
     // 앱이 시작한 PIE를 에디터에 남기지 않도록 정리를 마친 뒤 끝낸다.
     if (service.activities.some((a) => a.kind === 'pie')) {
       e.preventDefault();
-      void service.stopPie('앱을 꺼 PIE 위임을 멈췄어요.').then(() => app.quit());
+      void service.prepareQuit().then(() => app.quit());
       return;
     }
     service.dispose();

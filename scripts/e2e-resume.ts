@@ -425,6 +425,26 @@ parts.clock = async () => {
   c.svc.dispose();
 };
 
+parts.quit = async () => {
+  c = await fresh();
+  await runLimited(c, rejected(2));
+  // 종료하면서 PIE 정리를 기다리는 동안 재개 시각이 지난다.
+  let settle!: () => void;
+  const inner = c.svc as unknown as { pieRun?: object };
+  inner.pieRun = { root: c.repo, id: 'x', abort: new AbortController(), done: new Promise<void>((r) => (settle = r)) };
+  const quitting = c.svc.prepareQuit();
+  await until(() => Date.now() > c.rec()!.wait!.resumeAt + 1500);
+  await c.svc.checkResume();
+  check('종료 중에는 예약을 이어 실행하지 않고 남겨 둠', prompts().length === 1 && !!c.rec()?.wait);
+  inner.pieRun = undefined;
+  settle();
+  await quitting;
+  c = relaunch(c);
+  await c.svc.openRepo(c.repo);
+  check('다시 켜면 남은 예약을 이어 실행', (await until(() => c.done() === 1)) && prompts().length === 2);
+  c.svc.dispose();
+};
+
 parts.off = async () => {
   // ── 10. 옵션을 끈 기존 흐름 ──
   c = await fresh();

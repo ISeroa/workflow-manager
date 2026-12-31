@@ -39,6 +39,10 @@ export interface CodexReviewRecord {
   contract: string;
   /** Codex에 요청을 보내지 않고 끝났거나 아직 보내기 전. 같은 내용을 다시 검증하면 검토할 수 있다. */
   unsent?: boolean;
+  /** 같은 내용을 사용자가 다시 요청한 횟수 */
+  attempt?: number;
+  /** 요청한 앱 프로세스. 다른 앱 창이 아직 검토 중인지 확인한다. */
+  pid?: number;
   /** running인데 앱이 검토 중이 아니면 도중에 앱이 꺼진 것이다. skipped는 요청을 보내지 않고 멈춘 것 (이유는 error). */
   status: 'running' | 'done' | 'error' | 'cancelled' | 'skipped';
   startedAt: string;

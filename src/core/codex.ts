@@ -52,6 +52,10 @@ class CodexServer extends EventEmitter {
   closed = false;
   /** 이 연결에서 시작했거나 이어받은 스레드 */
   readonly threads = new Set<string>();
+  /** 이 연결을 쓰고 있는 요청 수 */
+  users = 0;
+  /** 새 요청에 쓰지 않고, 남은 요청이 끝나면 닫는다. */
+  retired = false;
 
   constructor(readonly exe: string) {
     super();
@@ -216,12 +220,16 @@ export class CodexClient {
   private server?: Promise<CodexServer>;
   /** 연결을 쓰고 있는 요청과 상태 확인 수 */
   private active = 0;
+  /** 아직 닫지 않은 연결. 새 요청에 쓰지 않는 것도 들어 있다. */
+  private open = new Set<CodexServer>();
 
   private connect(): Promise<CodexServer> {
     if (this.server) return this.server;
     const p = (async () => {
       const s = new CodexServer(resolveCodexExe());
+      this.open.add(s);
       s.once('exit', () => {
+        this.open.delete(s);
         if (this.server === p) this.server = undefined;
       });
       try {
@@ -240,6 +248,24 @@ export class CodexClient {
     return p;
   }
 
+  /** 연결을 빌려 쓴다. 응답하지 않는 연결은 새 요청에서 빼고, 함께 쓰던 다른 요청이 모두 끝나면 닫는다. */
+  private async use<T>(fn: (s: CodexServer) => Promise<T>): Promise<T> {
+    const s = await this.connect();
+    s.users++;
+    try {
+      return await fn(s);
+    } finally {
+      s.users--;
+      if (s.retired && !s.users) s.kill();
+    }
+  }
+
+  private async retire(s: CodexServer) {
+    s.retired = true;
+    const p = this.server;
+    if (p && (await p.catch(() => undefined)) === s && this.server === p) this.server = undefined;
+  }
+
   /** 설치·로그인 상태와 설정된 모델을 쓸 수 있는지. 모델은 부르지 않는다. */
   async status(cwd?: string): Promise<CodexStatus> {
     let exe: string;
@@ -251,19 +277,20 @@ export class CodexClient {
     this.active++;
     let badModel = false;
     try {
-      const s = await this.connect();
-      const r = await s.request('account/read', { refreshToken: false }, 20_000);
-      const account = r.account as { type?: string; planType?: string } | null;
-      const out: CodexStatus = { exe, loggedIn: !!account || r.requiresOpenaiAuth === false, account: account ? [account.type, account.planType].filter(Boolean).join(' · ') : undefined };
-      if (!out.loggedIn) return out;
-      try {
-        out.model = await this.usableModel(s, await this.config(s, cwd), account);
-      } catch (e) {
-        if (!(e instanceof CodexModelError)) throw e;
-        out.modelError = e.message;
-        badModel = true;
-      }
-      return out;
+      return await this.use(async (s) => {
+        const r = await s.request('account/read', { refreshToken: false }, 20_000);
+        const account = r.account as { type?: string; planType?: string } | null;
+        const out: CodexStatus = { exe, loggedIn: !!account || r.requiresOpenaiAuth === false, account: account ? [account.type, account.planType].filter(Boolean).join(' · ') : undefined };
+        if (!out.loggedIn) return out;
+        try {
+          out.model = await this.usableModel(s, await this.config(s, cwd), account);
+        } catch (e) {
+          if (!(e instanceof CodexModelError)) throw e;
+          out.modelError = e.message;
+          badModel = true;
+        }
+        return out;
+      });
     } catch (e) {
       return { exe, loggedIn: false, error: (e as Error).message };
     } finally {
@@ -276,16 +303,17 @@ export class CodexClient {
   async usage(): Promise<{ loggedIn: boolean; who?: string; plan?: string; limits?: Obj; error?: string }> {
     this.active++;
     try {
-      const s = await this.connect();
-      const r = await s.request('account/read', { refreshToken: false }, 20_000);
-      const a = r.account as { type?: string; planType?: string; email?: string } | null;
-      if (!a && r.requiresOpenaiAuth !== false) return { loggedIn: false };
-      const out = { loggedIn: true, who: a?.email ?? a?.type, plan: a ? [a.type, a.planType].filter(Boolean).join(' · ') : undefined };
-      try {
-        return { ...out, limits: await s.request('account/rateLimits/read', {}, 20_000) };
-      } catch (e) {
-        return { ...out, error: (e as Error).message };
-      }
+      return await this.use(async (s) => {
+        const r = await s.request('account/read', { refreshToken: false }, 20_000);
+        const a = r.account as { type?: string; planType?: string; email?: string } | null;
+        if (!a && r.requiresOpenaiAuth !== false) return { loggedIn: false };
+        const out = { loggedIn: true, who: a?.email ?? a?.type, plan: a ? [a.type, a.planType].filter(Boolean).join(' · ') : undefined };
+        try {
+          return { ...out, limits: await s.request('account/rateLimits/read', {}, 20_000) };
+        } catch (e) {
+          return { ...out, error: (e as Error).message };
+        }
+      });
     } finally {
       this.active--;
     }
@@ -324,12 +352,13 @@ export class CodexClient {
     return model;
   }
 
-  /** 사용자의 Codex 설정에 있는 MCP 서버·앱·플러그인은 샌드박스 밖에서 쓰기를 할 수 있어 설계 세션에서는 모두 끈다. */
+  /** 사용자의 Codex 설정에 있는 MCP 서버·앱·플러그인·hook은 샌드박스 밖에서 쓰기를 할 수 있어 읽기 전용 세션에서는 모두 끈다. */
   private isolation(config: Obj): Obj {
     const servers = Object.keys((config.mcp_servers as Obj | undefined) ?? {});
     return {
       'features.apps': false,
       'features.plugins': false,
+      'features.hooks': false,
       web_search: 'disabled',
       ...Object.fromEntries(servers.map((n) => [`mcp_servers.${/^[\w-]+$/.test(n) ? n : JSON.stringify(n)}.enabled`, false])),
     };
@@ -342,10 +371,11 @@ export class CodexClient {
     let lost = false;
     if (o.threadId) {
       try {
-        r = await s.request('thread/resume', { ...common, threadId: o.threadId, excludeTurns: true });
+        r = await s.request('thread/resume', { ...common, threadId: o.threadId, excludeTurns: true }, Number(process.env.WF_CODEX_START_MS ?? 60_000));
       } catch (e) {
-        if (s.closed) throw e;
-        lost = true; // 기록이 지워진 스레드: 저장해 둔 초안으로 새 스레드를 시작한다.
+        // 기록이 없거나 읽을 수 없는 스레드만 저장해 둔 초안으로 새로 시작한다. 잠깐의 오류로 대화를 버리지 않는다.
+        if (s.closed || e instanceof CodexTimeout || !/rollout|thread not found/i.test((e as Error).message)) throw e;
+        lost = true;
       }
     }
     const fresh = !r;
@@ -364,7 +394,7 @@ export class CodexClient {
     this.active++;
     let badModel = false;
     try {
-      return await this.runTurn(o);
+      return await this.use((s) => this.runTurn(s, o));
     } catch (e) {
       badModel = e instanceof CodexModelError;
       throw e;
@@ -374,11 +404,10 @@ export class CodexClient {
     }
   }
 
-  private async runTurn(o: TurnRequest): Promise<string> {
+  private async runTurn(s: CodexServer, o: TurnRequest): Promise<string> {
     const stop = () => {
       if (o.signal.aborted) throw new CodexCancelled('요청을 취소했어요.');
     };
-    const s = await this.connect();
     stop();
     const acc = await s.request('account/read', { refreshToken: false });
     if (!acc.account && acc.requiresOpenaiAuth !== false) throw new Error('Codex에 로그인되어 있지 않아요. Codex에 로그인한 뒤 다시 시도하세요.');
@@ -412,11 +441,15 @@ export class CodexClient {
         o.signal.removeEventListener('abort', abort);
         fn();
       };
+      /** 서버에서는 계속 진행 중일 수 있는 요청을 포기한다. 같은 연결의 다른 요청은 끊지 않는다. */
+      const giveUp = (e: Error) => {
+        if (turnId && !interrupting) s.request('turn/interrupt', { threadId: thread.id, turnId }, 10_000).catch(() => {});
+        void this.retire(s).then(() => end(() => reject(e)));
+      };
       const touch = () => {
         clearTimeout(idle);
         idle = setTimeout(() => {
-          end(() => reject(new Error('Codex가 오랫동안 응답하지 않아 연결을 끊었어요. 다시 시도하세요.')));
-          s.kill();
+          giveUp(new Error('Codex가 오랫동안 응답하지 않아 요청을 멈췄어요. 다시 시도하세요.'));
         }, idleMs);
       };
       const onExit = (why: string) => end(() => reject(o.signal.aborted ? new CodexCancelled('요청을 취소했어요.') : new Error(why)));
@@ -427,8 +460,8 @@ export class CodexClient {
       };
       const abort = () => {
         onAbort();
-        // 중단 요청에 답하지 않으면 연결을 끊어서라도 멈춘다.
-        force ??= setTimeout(() => s.kill(), 8000);
+        // 중단 요청에 답하지 않으면 기다리지 않고 끝낸다.
+        force ??= setTimeout(() => giveUp(new CodexCancelled('요청을 취소했어요.')), 8000);
       };
       /** turn id를 받기 전에 온 알림. 어느 요청의 것인지 알 수 있을 때까지 미룬다. */
       let early: [string, Obj][] = [];
@@ -480,9 +513,9 @@ export class CodexClient {
           for (const [m, p] of queued) onNote(m, p);
         },
         (e: Error) => {
-          end(() => reject(e));
-          // 답이 늦을 뿐 서버에서는 계속 진행 중일 수 있으므로 연결을 끊어 멈춘다.
-          if (e instanceof CodexTimeout) s.kill();
+          // 답이 늦을 뿐 서버에서는 계속 진행 중일 수 있다.
+          if (e instanceof CodexTimeout) giveUp(o.signal.aborted ? new CodexCancelled('요청을 취소했어요.') : e);
+          else end(() => reject(e));
         },
       );
     });
@@ -491,5 +524,6 @@ export class CodexClient {
   dispose() {
     void this.server?.then((s) => s.kill()).catch(() => {});
     this.server = undefined;
+    for (const s of [...this.open]) s.kill();
   }
 }

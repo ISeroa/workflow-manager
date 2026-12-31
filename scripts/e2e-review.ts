@@ -358,6 +358,77 @@ const parts: Record<string, () => Promise<void>> = {
     }
   },
 
+  async retry() {
+    await fresh();
+    put('next.json', { mode: 'fail' });
+    await svc.start(WP, CT, { codexReview: true });
+    await ended();
+    check('실패한 검토는 다시 요청할 수 있다고 표시', (await cr())?.canRetry === true);
+    await svc.verify(WP, CT);
+    await verified(2);
+    check('검증만 다시 하면 자동으로 다시 보내지 않음', await noTurn(1));
+    // 같은 로컬 상태를 읽은 두 앱에서 함께 눌러도 요청은 한 번이다.
+    const b = new WorkflowService(new LocalStore(storeDir));
+    await b.openRepo(repo);
+    await Promise.all([svc.retryCodexReview(WP, CT), b.retryCodexReview(WP, CT)]);
+    await until(() => [svc, b].every((s) => !s.activities.length));
+    const both = [await svc.changes(WP, CT), await b.changes(WP, CT)].map((v) => v.codexReview!);
+    check('두 앱에서 다시 요청해도 한 번만 보냄', turns().length === 2 && both.filter((v) => v.status === 'done').length === 1, JSON.stringify(both));
+    b.dispose();
+    svc.dispose();
+
+    await fresh();
+    put('next.json', { mode: 'fail' });
+    await svc.start(WP, CT, { codexReview: true });
+    await ended();
+    put('review-hold', '');
+    await svc.retryCodexReview(WP, CT);
+    await until(() => turns().length === 2);
+    await expectError('검토 중에는 다시 요청할 수 없음', () => svc.retryCodexReview(WP, CT), /다시 요청할 수 있는/);
+    svc.cancelCodexReview();
+    drop('review-hold');
+    check('취소한 검토도 다시 요청할 수 있음', (await cr())?.canRetry === true);
+    await svc.retryCodexReview(WP, CT);
+    await until(() => rec()?.review?.status === 'done');
+    check('다시 요청해 결과를 받음', turns().length === 3 && (await cr())?.fresh === true && !(await cr())?.canRetry);
+    await expectError('결과가 있으면 다시 요청하지 않음', () => svc.retryCodexReview(WP, CT), /다시 요청할 수 있는/);
+    const saved = rec()!;
+    svc.store.setSession(repo, WP, CT, { ...saved, review: { ...saved.review!, status: 'running', pid: process.ppid, startedAt: new Date().toISOString() } });
+    check('다른 앱 창이 검토 중이면 다시 요청할 수 없음', (await cr())?.status === 'waiting' && !(await cr())!.canRetry && /다른 앱 창/.test((await cr())!.reason!));
+    svc.dispose();
+  },
+
+  // 설계와 검토는 Codex 연결 하나를 함께 쓴다.
+  async shared() {
+    await fresh();
+    put('review-hold', '');
+    await svc.start(WP, CT, { codexReview: true });
+    await until(() => turns().length === 1);
+    const { id } = await svc.designCreate();
+    const design = () => svc.design.view(repo, id);
+    process.env.WF_CODEX_START_MS = '500';
+    put('next.json', { mode: 'no-start' });
+    svc.designSend(id, '안녕');
+    await until(() => !design().running);
+    delete process.env.WF_CODEX_START_MS;
+    check('설계 요청이 응답하지 않아도 검토는 계속됨', /응답하지 않아요/.test(design().messages.at(-1)!.text) && reviewing() && rec()?.review?.status === 'running');
+    const inits = () => log().filter((m) => m.method === 'initialize').length;
+    svc.designSend(id, '다시');
+    await until(() => !design().running);
+    check('다음 설계 요청은 새 연결로 보냄', design().messages.at(-1)!.role === 'codex' && inits() === 2 && reviewing());
+    put('next.json', { mode: 'ignore-interrupt' });
+    svc.designSend(id, '오래');
+    await until(() => !!design().partial);
+    svc.design.cancel(id);
+    check('중단에 답하지 않는 설계도 취소로 끝남', (await until(() => !design().running)) && /취소했어요/.test(design().messages.at(-1)!.text));
+    drop('review-hold');
+    await ended();
+    check('검토는 결과까지 받음', (await cr())?.status === 'done');
+    const open = (svc.design.codex as unknown as { open: Set<unknown> }).open;
+    check('쓰지 않는 연결은 남기지 않음', await until(() => open.size === 0), String(open.size));
+    svc.dispose();
+  },
+
   async pure() {
     const file = (p: string, diff: string, more = {}): ChangedFile => ({ path: p, status: 'modified', category: 'allowed', extraAllowed: false, version: '', binary: false, diff, ...more });
     const pkg = { id: WP } as PackageDef;

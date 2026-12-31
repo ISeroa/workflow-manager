@@ -1,7 +1,7 @@
 // 테스트용 NarshaMCP·에디터 대체 (WF_NARSHA_EXE). 실제 Unreal Editor를 건드리지 않는다.
 // 에디터 상태는 FAKE_NARSHA_DIR의 파일에 두어 연결(프로세스)이 바뀌어도 이어진다.
 //   editor.json: { closed, project, ambiguous, pie: { map, net, n, by }, health: [쪽별 값], log: [{ at, message }] }
-//   mode.json: { health(시작 체력, 기본 90), startError, startErrorTimes(처음 몇 번만 실패), startHang, startLeaves(실패해도 PIE가 남음), startEnds(실패하며 스스로 끝냄), startUser(그 사이 사용자가 PIE를 시작함), crashOn, endOn, logFail, stopFail, stopSlow(시간 초과로 답하고 조금 뒤 끝냄), stopStuck(시간 초과로 답하고 끝내지 않음) } / start-hold: 있는 동안 시작 응답을 미룬다
+//   mode.json: { health(시작 체력, 기본 90), startError, startErrorTimes(처음 몇 번만 실패), startHang, startLeaves(실패해도 PIE가 남음), startEnds(실패하며 스스로 끝냄), startClosing(스스로 끝냈지만 이 시간(ms) 동안 아직 닫히는 중), startUser(그 사이 사용자가 PIE를 시작함), crashOn, endOn, logFail, stopFail, stopSlow(시간 초과로 답하고 조금 뒤 끝냄), stopStuck(시간 초과로 답하고 끝내지 않음) } / start-hold: 있는 동안 시작 응답을 미룬다
 //   calls.ndjson: 받은 도구 호출
 const fs = require('node:fs');
 const path = require('node:path');
@@ -48,8 +48,12 @@ async function tool(name, a) {
     if (mode.startHang) return new Promise(() => {});
     e.starts = (e.starts ?? 0) + 1;
     if (e.starts > (mode.startErrorTimes ?? Infinity)) delete mode.startError;
-    if (mode.startError && (mode.startEnds || mode.startUser)) {
+    if (mode.startError && (mode.startEnds || mode.startUser || mode.startClosing)) {
       ended(e);
+      if (mode.startClosing) {
+        e.pie = { map: a.map_path, net: a.net_mode, n: a.num_clients, by: 'app' };
+        setTimeout(() => save({ ...read('editor.json'), pie: undefined }), mode.startClosing);
+      }
       if (mode.startUser) e.pie = { map: '/Game/User', net: 'standalone', n: 1, by: 'user' };
     }
     if (mode.startError && !mode.startLeaves) save(e);
@@ -101,7 +105,7 @@ async function tool(name, a) {
     case 'pie_read_gameplay_attributes':
       return { success: true, attributes: Object.fromEntries(a.attribute_names.map((n) => [n, n === 'Health' ? e.health[id] : { value: null, reason: 'not found' }])) };
     case 'pie_wait_for_condition':
-      return { success: true, matched: a.condition.type !== 'tag_active', reason: 'fake' };
+      return { success: true, matched: a.condition.type !== 'actor_property_equals', reason: 'fake' };
     case 'capture_pie_viewport':
       return { image: PNG };
     case 'pie_get_player_state':

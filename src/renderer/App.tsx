@@ -1340,6 +1340,12 @@ export function App() {
     });
   const cancelPie = () => act(async () => void (await call(window.wf.pieCancel(), setError)));
   const cancelCodexReview = () => act(async () => void (await call(window.wf.cancelCodexReview(), setError)));
+  const retryCodexReview = () =>
+    sel &&
+    act(async () => {
+      await call(window.wf.retryCodexReview(sel.wp, sel.ct), setError);
+      await refresh();
+    });
   const cancelVerify = () => act(async () => void (await call(window.wf.cancelVerify(), setError)));
 
   const commit = () =>
@@ -2057,7 +2063,7 @@ export function App() {
               )}
 
               {task.state === 'review' && changes?.codexReview && (
-                <CodexReviewPanel view={changes.codexReview} collapsed={collapsed} onToggle={toggleSection} onCancel={cancelCodexReview} />
+                <CodexReviewPanel view={changes.codexReview} collapsed={collapsed} onToggle={toggleSection} onCancel={cancelCodexReview} onRetry={retryCodexReview} busy={busy} />
               )}
 
               {task.state === 'review' && changes && (
@@ -2364,7 +2370,7 @@ function GuideCards(p: {
                           <span className="faint">{p.pieBusy ? 'PIE 위임이 진행 중이에요.' : 'Claude나 Codex가 PIE를 실행해 결과를 보여 줘요.'}</span>
                         </div>
                       )}
-                      {it.pieRun && <PieResult wp={p.wp} step={st.id} index={i} run={it.pieRun} onCancel={p.onCancelPie} />}
+                      {it.pieRun && <PieResult key={it.pieRun.id} wp={p.wp} step={st.id} index={i} run={it.pieRun} onCancel={p.onCancelPie} />}
                       <label className="check">
                         <input
                           type="checkbox"
@@ -2807,7 +2813,7 @@ function VerifyPanel(p: {
 const SEVERITY = { high: { cls: 'fail', text: '높음' }, medium: { cls: 'warn', text: '중간' }, low: { cls: 'plain', text: '낮음' } } as const;
 
 /** Codex 자동 코드 검토 결과. 참고용이며 Commit 조건을 바꾸지 않는다. '발견 사항 없음'과 '검토 실패'를 구분해 보여 준다. */
-function CodexReviewPanel(p: { view: CodexReviewView; collapsed: Set<SectionId>; onToggle: (id: SectionId) => void; onCancel: () => void }) {
+function CodexReviewPanel(p: { view: CodexReviewView; collapsed: Set<SectionId>; onToggle: (id: SectionId) => void; onCancel: () => void; onRetry: () => void; busy: boolean }) {
   const v = p.view;
   const findings = v.findings ?? [];
   const old = !v.fresh;
@@ -2833,7 +2839,13 @@ function CodexReviewPanel(p: { view: CodexReviewView; collapsed: Set<SectionId>;
           {v.at && v.status !== 'running' && <span className="faint">{new Date(v.at).toLocaleTimeString()}</span>}
         </>
       }
-      actions={v.status === 'running' && <button className="danger" onClick={p.onCancel} data-testid="codex-review-cancel">검토 취소</button>}
+      actions={
+        v.status === 'running' ? (
+          <button className="danger" onClick={p.onCancel} data-testid="codex-review-cancel">검토 취소</button>
+        ) : (
+          v.canRetry && <button onClick={p.onRetry} disabled={p.busy} title="Codex에 같은 내용을 한 번 더 요청해요" data-testid="codex-review-retry">다시 검토</button>
+        )
+      }
     >
       <div className="body review-body">
         {old && <div className="warn-text">검토를 시작한 뒤 파일이나 작업 정의가 바뀌었어요. 지금 내용에 대한 결과가 아니에요.</div>}

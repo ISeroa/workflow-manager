@@ -91,6 +91,9 @@ export async function runReviewSmoke(win: BrowserWindow, service: WorkflowServic
       await waitFor('검토 실패', status('검토 실패'));
       record('실패 이유와 보존 안내, 검증 통과 유지', /사용량 한도/.test(await text('codex-review-reason')) && /그대로예요/.test(await text('codex-review-reason')) && /✓ 통과 1/.test(await text('verify')), await text('codex-review-reason'));
       await shot('error', 'codex-review');
+      await click('codex-review-retry');
+      await waitFor('다시 검토한 결과', status('발견 사항'));
+      record('다시 검토: 요청 한 번 더, 결과 표시', turns() === 2 && !(await js<boolean>(`!!${q('codex-review-retry')}`)));
     }
     if (step === 'skip') {
       await waitFor('검토하지 않음', status('검토하지 않음'));

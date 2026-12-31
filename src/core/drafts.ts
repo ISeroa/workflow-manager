@@ -15,6 +15,15 @@ export interface PlanVerify {
   name: string | null;
   value: string;
 }
+/** editor-guide.yaml item의 pie. 쓰지 않는 값은 null */
+export interface PlanPie {
+  map: string;
+  net_mode: string;
+  clients: number | null;
+  inputs: { id: string; action: string; value: { x: number | null; y: number | null; z: number | null } | null; hold_ms: number | null }[];
+  steps: string[];
+  expect: { on: string; text: string }[];
+}
 export interface Plan {
   title: string;
   description: string;
@@ -27,7 +36,7 @@ export interface Plan {
     gate: 'before_commit' | 'after' | 'before_pr';
     ct: string | null;
     title: string;
-    items: { target: string | null; action: string; expected: string; restart_editor: boolean }[];
+    items: { target: string | null; action: string; expected: string; restart_editor: boolean; pie?: PlanPie | null }[];
   }[];
   execution_guide: string;
 }
@@ -37,6 +46,15 @@ export const str: Schema = { type: 'string' };
 export const nullable = (t: string): Schema => ({ type: [t, 'null'] });
 export const list = (items: Schema): Schema => ({ type: 'array', items });
 export const obj = (properties: Record<string, Schema>): Schema => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
+const orNull = (s: Schema): Schema => ({ anyOf: [{ type: 'null' }, s] });
+const pie = obj({
+  map: str,
+  net_mode: { type: 'string', enum: ['standalone', 'listen_server', 'dedicated_server'] },
+  clients: nullable('integer'),
+  inputs: list(obj({ id: str, action: str, value: orNull(obj({ x: nullable('number'), y: nullable('number'), z: nullable('number') })), hold_ms: nullable('number') })),
+  steps: list(str),
+  expect: list(obj({ on: str, text: str })),
+});
 const verify = list(obj({ kind: { type: 'string', enum: ['use', 'manual'] }, name: nullable('string'), value: str }));
 
 /** 설계 응답 형식. message를 먼저 두어 스트리밍 중에도 대화 내용을 보여 준다. */
@@ -58,7 +76,7 @@ export const DESIGN_SCHEMA: Schema = obj({
             gate: { type: 'string', enum: ['before_commit', 'after', 'before_pr'] },
             ct: nullable('string'),
             title: str,
-            items: list(obj({ target: nullable('string'), action: str, expected: str, restart_editor: { type: 'boolean' } })),
+            items: list(obj({ target: nullable('string'), action: str, expected: str, restart_editor: { type: 'boolean' }, pie: orNull(pie) })),
           }),
         ),
         execution_guide: str,
@@ -103,6 +121,16 @@ const ctId = (i: number) => `CT-${String(i + 1).padStart(3, '0')}`;
 const yaml = (o: unknown) => YAML.stringify(o, { lineWidth: 0 });
 const toVerify = (v: PlanVerify[]) => v.map((x) => (x.kind === 'manual' ? { manual: x.value } : { ...(x.name ? { name: x.name } : {}), use: x.value }));
 
+const filled = (o: object) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== null && v !== undefined));
+const toPie = (p: PlanPie) => ({
+  map: p.map,
+  net_mode: p.net_mode,
+  ...(p.clients ? { clients: p.clients } : {}),
+  ...(p.inputs?.length ? { inputs: p.inputs.map((i) => filled({ ...i, value: i.value && Object.keys(filled(i.value)).length ? filled(i.value) : null })) } : {}),
+  steps: p.steps,
+  expect: p.expect.map((e) => ({ on: e.on, text: e.text })),
+});
+
 /** 초안을 .workflow/changes/<WP-ID>/ 아래 파일 내용으로 바꾼다. */
 export function planToFiles(p: Plan, wp: string, base: string): Record<string, string> {
   const files: Record<string, string> = {
@@ -127,7 +155,7 @@ export function planToFiles(p: Plan, wp: string, base: string): Record<string, s
         id: `E${String(i + 1).padStart(2, '0')}`,
         ...(s.gate === 'before_pr' ? { before: 'PR' } : { [s.gate]: s.ct ?? '' }),
         title: s.title,
-        items: s.items.map((it) => ({ ...(it.target ? { target: it.target } : {}), action: it.action, expected: it.expected, ...(it.restart_editor ? { restart_editor: true } : {}) })),
+        items: s.items.map((it) => ({ ...(it.target ? { target: it.target } : {}), action: it.action, expected: it.expected, ...(it.restart_editor ? { restart_editor: true } : {}), ...(it.pie ? { pie: toPie(it.pie) } : {}) })),
       })),
     });
   }
@@ -142,6 +170,12 @@ const parse = (text: string | undefined): Record<string, unknown> => {
     return {};
   }
 };
+
+/** 에디터 안내에 있는 PIE 실행 설정 수 */
+export function pieCount(files: Record<string, string>): number {
+  const { steps } = parse(files[EDITOR_GUIDE_FILE]);
+  return (Array.isArray(steps) ? steps : []).flatMap((s) => (Array.isArray(s?.items) ? s.items : [])).filter((i) => i?.pie).length;
+}
 
 /** package.yaml에서 등록에 쓰는 값. 읽을 수 없으면 빈 문자열. */
 export function packageFields(files: Record<string, string>): { wp: string; branch: string; base: string; title: string } {

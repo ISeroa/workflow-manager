@@ -189,7 +189,8 @@ export interface GuideStep {
 export const EDITOR_GUIDE_FILE = 'editor-guide.yaml';
 
 const NET_MODES: PieNetMode[] = ['standalone', 'listen_server', 'dedicated_server'];
-const GAME_PATH = /^\/Game\/[\w/]+$/;
+/** Unreal이 패키지 경로에 쓰지 못하게 하는 글자(INVALID_LONGPACKAGE_CHARACTERS)만 거른다. 한글과 하이픈은 쓸 수 있다. */
+const GAME_PATH = /^\/Game(\/[^\s\\/:*?"<>|',.&!~@#]+)+$/;
 
 /** item의 선택 항목 pie. 적힌 값만 읽고 빠진 값을 자연어 설명에서 추측하지 않는다. */
 function readPie(v: unknown, where: string, errors: string[]): PieSpec | undefined {

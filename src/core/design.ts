@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DesignDraft, DesignEdit, DesignMessage, DesignSummary } from '../shared/types.js';
 import { CodexCancelled, CodexClient } from './codex.js';
-import { DESIGN_SCHEMA, DraftStore, filesDigest, isDraftFile, packageFields, parseAnswer, partialMessage, planToFiles, setPackageField, workflowAt, type DesignBase, type DraftRecord } from './drafts.js';
+import { DESIGN_SCHEMA, DraftStore, filesDigest, isDraftFile, packageFields, parseAnswer, partialMessage, pieCount, planToFiles, setPackageField, workflowAt, type DesignBase, type DraftRecord } from './drafts.js';
 import { repoKey } from './personal.js';
 import type { Workflow } from './workflow.js';
 
@@ -50,6 +50,7 @@ function instructions(root: string, wf: Workflow, d: DraftRecord, unreal: boolea
     `- CT는 독립적으로 빌드되는 최소 변경으로 나눈다. allow는 수정할 파일을 저장소 상대 경로로 정확히 쓴다. 보호 경로는 넣지 않는다: ${wf.project.protected.join(', ') || '(없음)'}, .workflow/**`,
     '- context는 해당 CT에 직접 필요한 파일만. 저장소 지침, 위키, 이 계획의 가이드는 넣지 않는다.',
     '- editor_guide의 gate: before_commit(기본, ct 필수), after(ct 필수, Commit 뒤에만 가능한 확인), before_pr(PR 직전에만 가능한 확인, ct는 null). target·action·expected를 구체적으로 쓴다.',
+    '- items의 pie는 앱이 PIE를 대신 실행할 때 쓰는 설정이다. 사용자가 요청했을 때만 새로 넣고, 지금 초안에 있는 pie는 빼 달라는 요청이 없으면 그대로 옮긴다. 그 밖에는 null. 확인하지 못한 맵·Input Action 경로로 만들지 않는다. 서버와 클라이언트를 함께 띄우면 inputs를 쓸 수 없다.',
     unreal ? '- Unreal 프로젝트이므로 editor_guide가 하나 이상 필요하다. 저장소 지침이 PR 전 최종 확인을 요구하면 before_pr 단계도 넣는다.' : '- 에디터에서 할 일이 없으면 editor_guide는 빈 목록이다.',
     '- execution_guide는 사람이 읽는 Markdown: 목표와 범위, 설계 근거(문서명), 실행 순서, 확인할 것, 제외 범위. 위키 원문을 복사하지 않는다.',
     ...(wf.project.prTitle?.style === 'conventional' ? [`- pr_type은 ${wf.project.prTitle.types.join('|')} 중 하나${wf.project.prTitle.requireScope ? ', pr_scope는 필수' : ''}.`] : ['- pr_type·pr_scope는 저장소 규칙이 없으면 null.']),
@@ -77,12 +78,17 @@ const fence = (files: Record<string, string>) => Object.entries(files).map(([n, 
 export class DesignManager extends EventEmitter {
   readonly store: DraftStore;
   readonly codex = new CodexClient();
-  private running = new Map<string, { abort: AbortController; partial: string; activity: string }>();
+  private running = new Map<string, { abort: AbortController; title: string; partial: string; activity: string }>();
   private emitTimer = new Map<string, NodeJS.Timeout>();
 
   constructor(storeDir: string) {
     super();
     this.store = new DraftStore(path.join(storeDir, 'drafts'));
+  }
+
+  /** 응답을 기다리는 설계의 제목 (앱을 닫기 전에 알리는 데 쓴다) */
+  get runningTitles(): string[] {
+    return [...this.running.values()].map((r) => r.title);
   }
 
   isRunning(id: string) {
@@ -186,11 +192,11 @@ export class DesignManager extends EventEmitter {
     let d = this.store.get(root, id);
     const before = d.messages;
     d = this.store.save({ ...d, messages: [...before, { role: 'user', text: msg, at: at() }], pending: true });
-    const run = { abort: new AbortController(), partial: '', activity: 'Codex에 연결하는 중' };
+    const run = { abort: new AbortController(), title: this.title(d), partial: '', activity: 'Codex에 연결하는 중' };
     this.running.set(id, run);
 
     /** 응답을 기다리는 동안 저장된 초안을 다시 읽어 마무리한다. 지운 초안은 되살리지 않는다. */
-    const finish = (patch: (cur: DraftRecord) => Partial<DraftRecord>, add: Omit<DesignMessage, 'at'>[]) => {
+    const finish = (patch: (cur: DraftRecord) => Partial<DraftRecord>, add: () => Omit<DesignMessage, 'at'>[]) => {
       this.running.delete(id);
       if (this.store.exists(id)) {
         let cur = d; // 응답 중에는 고칠 수 없으므로, 파일을 잠시 읽지 못해도 보낼 때의 내용이 최신이다.
@@ -199,7 +205,8 @@ export class DesignManager extends EventEmitter {
         } catch {
           /* 보낼 때의 내용을 쓴다 */
         }
-        this.store.saveOrKeep({ ...cur, ...patch(cur), pending: undefined, messages: [...cur.messages, ...add.map((m) => ({ ...m, at: at() }))] });
+        const next = patch(cur);
+        this.store.saveOrKeep({ ...cur, ...next, pending: undefined, messages: [...cur.messages, ...add().map((m) => ({ ...m, at: at() }))] });
       }
       this.changed(id);
     };
@@ -259,15 +266,17 @@ export class DesignManager extends EventEmitter {
               if (!a.plan) return { knownFiles: filesDigest(cur.files), knownBase: base };
               const f = packageFields(cur.files);
               const files = planToFiles(a.plan, f.wp || cur.wp, f.base || cur.base);
+              const lost = pieCount(cur.files) - pieCount(files);
+              if (lost > 0) notes.push({ role: 'note', error: true, text: `새 초안에서 PIE 실행 설정(pie) ${lost}개가 빠졌어요. 필요하면 다시 넣어 달라고 요청하거나 editor-guide.yaml에 직접 적으세요.` });
               return { files, knownFiles: filesDigest(files), knownBase: base, rev: cur.rev + 1 };
             },
-            [{ role: 'codex', text: a.message, planned: !!a.plan || undefined }, ...notes],
+            () => [{ role: 'codex', text: a.message, planned: !!a.plan || undefined }, ...notes],
           );
         },
       )
       .catch((e: Error) => {
         const partial: Omit<DesignMessage, 'at'>[] = run.partial ? [{ role: 'codex', text: `${run.partial}\n…(여기까지 받음)` }] : [];
-        finish(() => ({}), [...partial, ...notes, { role: 'note', error: !(e instanceof CodexCancelled) || undefined, text: `${e.message} 초안과 대화는 그대로 있어요.` }]);
+        finish(() => ({}), () => [...partial, ...notes, { role: 'note', error: !(e instanceof CodexCancelled) || undefined, text: `${e.message} 초안과 대화는 그대로 있어요.` }]);
       });
     this.changed(id);
     return this.view(root, id);

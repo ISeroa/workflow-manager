@@ -18,6 +18,8 @@ export const accountKey = (who: string | undefined) => (who ? crypto.createHash(
 const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
 const left = (used: unknown) => (typeof used === 'number' && Number.isFinite(used) ? Math.round(Math.min(100, Math.max(0, 100 - used))) : undefined);
 
+const exhausted = (w: UsageWindow) => !!w.limited || w.remaining === 0;
+
 const CLAUDE_LABELS: Record<string, string> = {
   session: '5시간 한도',
   five_hour: '5시간 한도',
@@ -36,19 +38,47 @@ export function claudeQueryUsage(limits: Obj[], at: number, account?: string): U
     const label = CLAUDE_LABELS[kind] ?? (l.group === 'weekly' ? '주간 한도' : kind);
     return { label: scope ? `${label} (${scope})` : label, remaining: left(l.percent), resetsAt: Number.isNaN(t) ? undefined : t };
   });
-  return { windows, limited: windows.some((w) => w.remaining === 0), at, source: 'query', account };
+  return { windows, limited: windows.some(exhausted), at, source: 'query', account };
 }
 
 /** 실행 중 받은 rate_limit_event의 rate_limit_info. 구간 정보가 전혀 없으면 undefined */
 export function claudeEventUsage(info: Obj, at: number, account?: string): UsageRecord | undefined {
   const one = typeof info.rateLimitType === 'string' ? { [info.rateLimitType]: info } : {};
   const all = isObj(info.unifiedWindows) && Object.keys(info.unifiedWindows).length ? info.unifiedWindows : one;
-  const windows = Object.entries(all).flatMap(([kind, v]) =>
-    isObj(v) ? [{ label: CLAUDE_LABELS[kind] ?? kind, remaining: left(typeof v.utilization === 'number' ? v.utilization * 100 : undefined), resetsAt: resetTimeMs(v.resetsAt) }] : [],
+  const rejected = info.status === 'rejected';
+  const windows: UsageWindow[] = Object.entries(all).flatMap(([kind, v]) =>
+    isObj(v) ? [{ ...(rejected && kind === info.rateLimitType ? { limited: true } : {}), label: CLAUDE_LABELS[kind] ?? kind, remaining: left(typeof v.utilization === 'number' ? v.utilization * 100 : undefined), resetsAt: resetTimeMs(v.resetsAt) }] : [],
   );
   if (!windows.length) return undefined;
-  return { windows, limited: info.status === 'rejected' || windows.some((w) => w.remaining === 0), at, source: 'event', account };
+  return { windows, limited: rejected || windows.some(exhausted), at, source: 'event', account };
 }
+
+/**
+ * 실행 중 받은 한도 알림을 마지막 값에 더한다. 알림에는 일부 구간이나 초기화 시각만 올 때가 많아, 같은 계정이면 알림에 없는 값은 남긴다.
+ * 남긴 값에는 원래 확인한 시각을 붙여 새 값처럼 보이지 않게 한다.
+ */
+export function mergeUsage(prev: UsageRecord | undefined, ev: UsageRecord): UsageRecord {
+  if (!prev || prev.account !== ev.account) return ev;
+  const live = prev.windows.filter((w) => w.resetsAt === undefined || w.resetsAt > ev.at).map((w) => ({ ...w, at: w.at ?? prev.at }));
+  const merged = ev.windows.map((w): UsageWindow => {
+    const old = live.find((o) => o.label === w.label);
+    if (!old) return w;
+    // 초기화 시각이 달라졌으면 새 구간이라 예전 비율을 쓰지 않는다.
+    const same = w.resetsAt === undefined || old.resetsAt === undefined || Math.abs(w.resetsAt - old.resetsAt) < 5 * 60_000;
+    if (!same) return w;
+    const resetsAt = w.resetsAt ?? old.resetsAt;
+    // 한도 도달 여부가 바뀌었으면 예전 비율은 맞지 않는다.
+    if (w.remaining !== undefined || old.remaining === undefined || !!w.limited !== exhausted(old)) return { ...w, resetsAt };
+    return { ...w, resetsAt, remaining: old.remaining, at: old.at };
+  });
+  const rest = live.filter((o) => !ev.windows.some((w) => w.label === o.label));
+  const windows = [...merged, ...rest].sort((a, b) => order(prev, a) - order(prev, b));
+  return { ...ev, windows, limited: ev.limited || windows.some(exhausted) };
+}
+const order = (r: UsageRecord, w: UsageWindow) => {
+  const i = r.windows.findIndex((x) => x.label === w.label);
+  return i < 0 ? r.windows.length : i;
+};
 
 const span = (mins: unknown) => {
   if (typeof mins !== 'number' || mins <= 0) return '한도 (구간 확인 불가)';
@@ -67,7 +97,7 @@ export function codexUsage(r: Obj, at: number, account?: string): UsageRecord {
       return { label: name ? `${span(w.windowDurationMins)} (${String(name)})` : span(w.windowDurationMins), remaining: left(w.usedPercent), resetsAt: resetTimeMs(w.resetsAt) };
     }),
   );
-  return { windows, limited: r.ordinaryUsageAllowed === false || snaps.some((s) => !!s.rateLimitReachedType) || windows.some((w) => w.remaining === 0), at, source: 'query', account };
+  return { windows, limited: r.ordinaryUsageAllowed === false || snaps.some((s) => !!s.rateLimitReachedType) || windows.some(exhausted), at, source: 'query', account };
 }
 
 /** 화면에 보여 줄 값. 초기화 시각이 지난 구간의 예전 수치는 쓰지 않는다. */
@@ -75,7 +105,9 @@ export function usageView(rec: UsageRecord | undefined, now: number, fresh: bool
   if (!rec?.windows.length) return { state: 'none', limited: fresh && !!rec?.limited, windows: [], at: rec?.at, source: rec?.source };
   const windows = rec.windows.map((w) => (w.resetsAt !== undefined && w.resetsAt <= now ? { label: w.label, expired: true } : w));
   const live = windows.some((w) => !w.expired);
-  // 초기화 시각을 모르는 예전 한도 도달은 지금도 그런지 알 수 없다.
-  const limited = rec.limited && live && (fresh || windows.some((w) => !w.expired && w.resetsAt !== undefined));
+  // 초기화 시각을 모르는 예전 한도 도달은 지금도 그런지 알 수 없다. 어느 구간이 찼는지 모르면 한 구간이라도 초기화된 뒤에는 도달로 보지 않는다.
+  const limited = rec.windows.some(exhausted)
+    ? windows.some((w) => !w.expired && exhausted(w) && (fresh || w.resetsAt !== undefined))
+    : rec.limited && live && (fresh || (!windows.some((w) => w.expired) && windows.some((w) => w.resetsAt !== undefined)));
   return { state: !live || windows.every((w) => w.remaining === undefined && w.resetsAt === undefined) ? 'none' : fresh ? 'now' : 'last', limited, windows, at: rec.at, source: rec.source };
 }

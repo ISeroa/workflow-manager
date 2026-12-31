@@ -225,6 +225,8 @@ export interface CodexReviewView {
   /** 내용을 볼 수 없어 검토하지 않은 바이너리 파일 */
   binaries?: string[];
   at?: string;
+  /** 결과를 받지 못했고, 같은 내용으로 다시 요청할 수 있음 */
+  canRetry?: boolean;
 }
 
 export type VerifyEvent =
@@ -464,6 +466,10 @@ export interface UsageWindow {
   resetsAt?: number;
   /** 초기화 시각이 지나 예전 값을 쓸 수 없음 */
   expired?: boolean;
+  /** 이 구간의 한도에 도달함 */
+  limited?: boolean;
+  /** 이 구간을 확인한 시각. 전체 시각(at)과 다를 때만 있음 */
+  at?: number;
 }
 
 /** 모델별 사용량. 조회는 모델 요청을 보내지 않는다. */
@@ -891,6 +897,8 @@ export interface WfApi {
   changes(wp: string, ct: string): Promise<IpcResult<ChangesView>>;
   verify(wp: string, scope: string): Promise<IpcResult<null>>;
   cancelVerify(): Promise<IpcResult<null>>;
+  /** 결과를 받지 못한 검토를 같은 내용으로 다시 요청한다. */
+  retryCodexReview(wp: string, ct: string): Promise<IpcResult<null>>;
   cancelCodexReview(): Promise<IpcResult<null>>;
   commit(wp: string, ct: string, req: CommitRequest): Promise<IpcResult<{ hash: string }>>;
   fetch(): Promise<IpcResult<null>>;

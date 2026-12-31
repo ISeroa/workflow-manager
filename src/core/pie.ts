@@ -222,16 +222,15 @@ export function pieTools(spec: PieSpec): ToolDef[] {
     { name: 'pie_stop', description: '앱이 시작해 둔 PIE를 끝낸다. 관찰을 모두 마친 뒤 쓴다.' },
     {
       name: 'pie_wait',
-      description: '조건이 맞을 때까지 기다린다 (최대 15초). matched가 false면 시간 안에 맞지 않은 것이다.',
+      description: '조건이 맞을 때까지 기다린다 (최대 15초). matched가 false면 시간 안에 맞지 않은 것이다. actor_property_equals는 bool·숫자·문자열·이름 속성만 비교한다. Gameplay Tag는 확인할 수 없으므로 태그가 필요한 조건은 unknown으로 보고한다.',
       props: {
         side,
-        type: { type: 'string', enum: ['seconds_elapsed', 'player_pawn_exists', 'actor_exists', 'actor_property_equals', 'tag_active'] },
+        type: { type: 'string', enum: ['seconds_elapsed', 'player_pawn_exists', 'actor_exists', 'actor_property_equals'] },
         seconds: { type: 'number', minimum: 0, maximum: 15 },
         player_index: player,
         actor_path: str('액터 이름이나 경로', 400),
         property: str('속성 이름'),
         value: { type: ['string', 'number', 'boolean'] },
-        tag: str('Gameplay Tag'),
         timeout_ms: { type: 'integer', minimum: 100, maximum: 15_000 },
       },
       required: ['side', 'type'],
@@ -426,12 +425,21 @@ export class PieSession {
     if (code === 'PIE_MAP_QUERY_FAILED' && !this.closed) {
       await this.stop();
       if (!this.cleanup && !this.closed) {
+        await this.settled();
         this.broken = undefined;
         code = await this.start();
       }
     }
     this.opened = !this.broken;
     return this.broken && `${this.broken} 모델은 부르지 않았어요.`;
+  }
+
+  /** 스스로 끝난 PIE가 다 닫힐 때까지 기다린다. 시간이 지나도 떠 있으면 사용자의 PIE일 수 있어 끄지 않고, 시작 전 확인에 맡긴다. */
+  private async settled() {
+    for (const until = Date.now() + Number(process.env.WF_PIE_STOP_MS ?? 30_000); Date.now() < until && !this.closed; await sleep(300)) {
+      const r = await (await this.narsha()).call('ue_check_health', {}, 15_000).catch(() => undefined);
+      if (isObj(r?.data.editor) && r.data.editor.is_pie_active === false) return;
+    }
   }
 
   /** 취소·시간 초과. 진행 중인 요청의 결과는 받아야 정리할 수 있으므로 끊지 않고, 다음 단계로만 넘어가지 않는다. */
@@ -509,7 +517,7 @@ export class PieSession {
         const condition: Obj = { ...rest };
         if (a.type === 'seconds_elapsed') condition.seconds = seconds ?? 1;
         if (a.type === 'player_pawn_exists') condition.player_index = player_index;
-        label = `대기 ${String(a.type)}${a.type === 'seconds_elapsed' ? ` ${condition.seconds}초` : ''}${a.actor_path ? ` ${a.actor_path}` : ''}${a.property ? `.${a.property} = ${a.value}` : ''}${a.tag ? ` ${a.tag}` : ''}`;
+        label = `대기 ${String(a.type)}${a.type === 'seconds_elapsed' ? ` ${condition.seconds}초` : ''}${a.actor_path ? ` ${a.actor_path}` : ''}${a.property ? `.${a.property} = ${a.value}` : ''}`;
         args = { operation: 'pie_wait_for_condition', condition, timeout_ms: a.type === 'seconds_elapsed' ? 15_000 : timeout_ms, client_id };
         break;
       }
