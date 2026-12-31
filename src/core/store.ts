@@ -1,7 +1,9 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { FONT_LIMITS, type CheckResult, type RunOutcome, type SectionId, type ThemeChoice, type ViewState, type WpPrState } from '../shared/types.js';
+import { FONT_LIMITS, type CheckResult, type CodexFinding, type PieModel, type PieRunView, type RunOutcome, type SectionId, type ThemeChoice, type ViewState, type WpPrState } from '../shared/types.js';
 import { repoKey, setPersonalPaths } from './personal.js';
+import type { UsageRecord } from './usage.js';
 
 /** CT 하나의 로컬 실행 기록. Commit하면 지운다. */
 export interface SessionRecord {
@@ -12,6 +14,64 @@ export interface SessionRecord {
   lastOutcome?: RunOutcome;
   /** 사용자가 이 CT에 추가로 허용한 범위 밖 경로 */
   extraAllow?: string[];
+  /** 이번 CT 실행에서 한도 초기화 후 자동 재개를 선택함 */
+  autoResume?: boolean;
+  /** 한도 초기화를 기다리는 자동 재개 예약 */
+  wait?: ResumeWait;
+  /** 자동 재개를 예약하지 않았거나 예약을 끝낸 이유 */
+  resumeNote?: string;
+  /** 이미 지난 초기화 시각으로 거절돼 짧은 간격으로 다시 예약한 횟수 (PC 시계가 서버보다 빠를 때) */
+  earlyResumes?: number;
+  /** 자동 검증을 시작하지 못했거나 결과를 인정하지 않은 이유 */
+  verifyNote?: string;
+  /** 이번 CT 실행에서 Codex 자동 검토를 선택함 */
+  codexReview?: boolean;
+  /** 마지막 Codex 자동 검토 */
+  review?: CodexReviewRecord;
+}
+
+/** Codex 자동 검토 한 번. 실행(run)·작업 트리 지문·CT 계약이 같은 요청을 이미 보냈으면 다시 시작하지 않는다. */
+export interface CodexReviewRecord {
+  id: string;
+  /** 검토한 변경을 남긴 Claude 실행 횟수 (SessionRecord.runs) */
+  run: number;
+  fingerprint: string;
+  contract: string;
+  /** Codex에 요청을 보내지 않고 끝났거나 아직 보내기 전. 같은 내용을 다시 검증하면 검토할 수 있다. */
+  unsent?: boolean;
+  /** 같은 내용을 사용자가 다시 요청한 횟수 */
+  attempt?: number;
+  /** 요청한 앱 프로세스. 다른 앱 창이 아직 검토 중인지 확인한다. */
+  pid?: number;
+  /** running인데 앱이 검토 중이 아니면 도중에 앱이 꺼진 것이다. skipped는 요청을 보내지 않고 멈춘 것 (이유는 error). */
+  status: 'running' | 'done' | 'error' | 'cancelled' | 'skipped';
+  startedAt: string;
+  finishedAt?: string;
+  error?: string;
+  summary?: string;
+  findings?: CodexFinding[];
+  binaries?: string[];
+}
+
+/** 자동 재개 예약. 재개 직전에 아래 값이 모두 그대로일 때만 같은 세션을 이어간다. */
+export interface ResumeWait {
+  id: string;
+  /** 저장소(repoKey)·WP·CT */
+  repo: string;
+  wp: string;
+  ct: string;
+  sessionId: string;
+  branch: string;
+  head: string;
+  /** 대기를 시작할 때의 작업 트리 지문 (Claude가 남긴 부분 수정 포함) */
+  fingerprint: string;
+  /** Claude를 실행할 때의 CT 계약과 실행 설정 해시 */
+  contract: string;
+  resetsAt: number;
+  resumeAt: number;
+  /** 재개 직전 확인이 일시적인 오류로 실패해 미룬 횟수 */
+  retries?: number;
+  createdAt: string;
 }
 
 /** 더 이상 이어서 실행하지 않는 세션 (예: Rebase로 HEAD가 바뀜). 기록과 로그는 남긴다. */
@@ -142,6 +202,12 @@ export interface GuideCheckRecord {
   at: string;
 }
 
+/** PIE 위임 실행 기록. 확인 체크(GuideCheckRecord)와 별개다. */
+export interface PieRunRecord extends Omit<PieRunView, 'stale'> {
+  stepHash: string;
+  basis: string;
+}
+
 interface RepoData {
   sessions: Record<string, SessionRecord>;
   verify?: Record<string, VerifyRecord>;
@@ -159,6 +225,8 @@ interface RepoData {
   prs?: Record<string, PrLinkRecord>;
   /** "에디터에서 할 일" 사람 확인 기록 (키: WP/step id). 공용 YAML에는 쓰지 않는다. */
   guides?: Record<string, GuideCheckRecord>;
+  /** PIE 위임의 마지막 실행 (키: WP/step id/항목 번호) */
+  pie?: Record<string, PieRunRecord>;
 }
 
 interface Settings {
@@ -173,12 +241,14 @@ interface StoreData {
   lastRepo?: string;
   settings: Settings;
   repos: Record<string, RepoData>;
+  /** 마지막으로 확인한 모델 사용량. 계정은 해시로만 남긴다. */
+  usage?: Partial<Record<PieModel, UsageRecord>>;
 }
 
 const THEMES: ThemeChoice[] = ['system', 'light', 'dark'];
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v : undefined);
-const SECTIONS: SectionId[] = ['def', 'chat', 'log', 'diff', 'verify'];
+const SECTIONS: SectionId[] = ['def', 'chat', 'log', 'diff', 'verify', 'review'];
 
 /** 범위를 벗어나거나 숫자가 아니면 기본값 */
 function fontSize(v: unknown, lim: { min: number; max: number; def: number }): number {
@@ -205,6 +275,9 @@ export class LocalStore {
   private data: StoreData;
   private readonly file: string;
   private notices: string[] = [];
+  /** 상태 파일을 읽은 시각. 이보다 나중에 생긴 실행 권한은 켜져 있는 다른 앱 창이 가져간 것이다. */
+  private readonly loadedAt = Date.now();
+  private claims = new Map<string, string>();
 
   constructor(readonly dir: string) {
     this.file = path.join(dir, 'state.json');
@@ -249,7 +322,12 @@ export class LocalStore {
       claudeExe: str(s.claudeExe),
       ghExe: str(s.ghExe),
     };
-    return { lastRepo: str(raw.lastRepo), settings, repos };
+    const usage: StoreData['usage'] = {};
+    for (const m of ['claude', 'codex'] as const) {
+      const u = isObj(raw.usage) ? raw.usage[m] : undefined;
+      if (isObj(u) && typeof u.at === 'number' && Array.isArray(u.windows)) usage[m] = u as unknown as UsageRecord;
+    }
+    return { lastRepo: str(raw.lastRepo), settings, repos, usage };
   }
 
   private save() {
@@ -365,6 +443,84 @@ export class LocalStore {
     this.save();
   }
 
+  /** 이 저장소에서 자동 재개를 기다리는 예약 */
+  waits(root: string): ResumeWait[] {
+    return Object.values(this.data.repos[repoKey(root)]?.sessions ?? {}).flatMap((s) => (s.wait ? [s.wait] : []));
+  }
+
+  /**
+   * 예약을 처리할 권한을 하나만 준다. 같은 로컬 상태를 읽은 다른 앱 프로세스와 겹쳐도 먼저 파일을 만든 쪽만 처리한다.
+   * mine: 이 앱이 가져옴, taken: 켜져 있는 다른 앱 창이 가져감, done: 이미 처리했는데 기록에만 남은 예약.
+   * 이 앱이 상태를 읽기 전에 생겼고 처리를 마치지 못한 권한은 앱이 도중에 꺼진 것이므로, 다음 번호의 파일로 다시 가져온다.
+   */
+  claimWait(id: string): 'mine' | 'taken' | 'done' {
+    const dir = path.join(this.dir, 'claims');
+    fs.mkdirSync(dir, { recursive: true });
+    for (let n = 1; ; n++) {
+      const file = path.join(dir, n === 1 ? id : `${id}.${n}`);
+      try {
+        fs.writeFileSync(file, '', { flag: 'wx' });
+        this.claims.set(id, file);
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      }
+      if (fs.statSync(file).mtimeMs >= this.loadedAt) return 'taken';
+      if (fs.readFileSync(file, 'utf8')) return 'done';
+    }
+    this.pruneClaims(dir);
+    return 'mine';
+  }
+
+  /** 오래된 기록은 더 필요 없다. */
+  private pruneClaims(dir: string) {
+    for (const f of fs.readdirSync(dir)) {
+      const p = path.join(dir, f);
+      try {
+        if (Date.now() - fs.statSync(p).mtimeMs > 60 * 86_400_000) fs.rmSync(p);
+      } catch {
+        /* 다른 프로세스가 먼저 지웠으면 무시 */
+      }
+    }
+  }
+
+  private reviewClaim(key: string[]): string {
+    return path.join(this.dir, 'claims', `review-${crypto.createHash('sha1').update(JSON.stringify(key)).digest('hex')}`);
+  }
+
+  /** 같은 검토 요청을 이 앱이나 다른 앱 프로세스가 이미 보냈는지 */
+  reviewClaimed(key: string[]): boolean {
+    return fs.existsSync(this.reviewClaim(key));
+  }
+
+  /**
+   * Codex 검토 요청을 보낼 권한. 같은 로컬 상태를 쓰는 앱 중 먼저 파일을 만든 하나만 true를 받는다.
+   * 보내기 바로 앞에서만 부르고 돌려주지 않으므로, 파일이 있으면 요청이 나간 것이다.
+   */
+  claimReview(key: string[]): boolean {
+    const file = this.reviewClaim(key);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    try {
+      fs.writeFileSync(file, '', { flag: 'wx' });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw e;
+    }
+    this.pruneClaims(path.dirname(file));
+    return true;
+  }
+
+  /** 가져온 예약의 해제를 저장했음을 남긴다. 저장이 실패해 예약이 다시 읽혀도 두 번 실행하지 않는다. */
+  settleWait(id: string) {
+    const file = this.claims.get(id);
+    this.claims.delete(id);
+    try {
+      if (file) fs.writeFileSync(file, 'done');
+    } catch {
+      /* 남기지 못하면 다음 실행에서 처리하지 못한 예약으로 본다 */
+    }
+  }
+
   deleteSession(root: string, wp: string, ct: string) {
     delete this.repo(root).sessions[`${wp}/${ct}`];
     this.save();
@@ -377,7 +533,7 @@ export class LocalStore {
     for (const [key, rec] of Object.entries(r.sessions)) {
       const [w, ct] = key.split('/');
       if (w !== wp) continue;
-      (r.archivedSessions ??= []).push({ ...rec, wp: w, ct, archivedAt: new Date().toISOString(), reason });
+      (r.archivedSessions ??= []).push({ ...rec, wait: undefined, wp: w, ct, archivedAt: new Date().toISOString(), reason });
       delete r.sessions[key];
       n++;
     }
@@ -390,7 +546,7 @@ export class LocalStore {
     const r = this.repo(root);
     const rec = r.sessions[`${wp}/${ct}`];
     if (!rec) return undefined;
-    const archived: ArchivedSession = { ...rec, wp, ct, archivedAt: new Date().toISOString(), reason };
+    const archived: ArchivedSession = { ...rec, wait: undefined, wp, ct, archivedAt: new Date().toISOString(), reason };
     (r.archivedSessions ??= []).push(archived);
     delete r.sessions[`${wp}/${ct}`];
     this.save();
@@ -421,6 +577,29 @@ export class LocalStore {
     return keys.length;
   }
 
+  getUsage(model: PieModel): UsageRecord | undefined {
+    return this.data.usage?.[model];
+  }
+
+  setUsage(model: PieModel, rec: UsageRecord) {
+    (this.data.usage ??= {})[model] = rec;
+    this.save();
+  }
+
+  getPie(root: string, wp: string, step: string, index: number): PieRunRecord | undefined {
+    return this.repo(root).pie?.[`${wp}/${step}/${index}`];
+  }
+
+  setPie(root: string, wp: string, step: string, index: number, rec: PieRunRecord) {
+    (this.repo(root).pie ??= {})[`${wp}/${step}/${index}`] = rec;
+    this.save();
+  }
+
+  /** PIE 위임 실행의 작업 폴더 (모델 로그와 캡처) */
+  pieDir(id: string): string {
+    return path.join(this.dir, 'pie', id);
+  }
+
   getGuide(root: string, wp: string, step: string): GuideCheckRecord | undefined {
     return this.repo(root).guides?.[`${wp}/${step}`];
   }
@@ -430,12 +609,15 @@ export class LocalStore {
     this.save();
   }
 
-  /** WP의 에디터 확인 기록을 모두 지운다 (Rebase 후 재확인). */
+  /** WP의 에디터 확인 기록과 PIE 위임 결과를 모두 지운다 (Rebase 후 재확인). */
   clearGuides(root: string, wp: string): number {
     const g = this.repo(root).guides ?? {};
     const keys = Object.keys(g).filter((k) => k.startsWith(`${wp}/`));
     for (const k of keys) delete g[k];
-    if (keys.length) this.save();
+    const pie = this.repo(root).pie ?? {};
+    const runs = Object.keys(pie).filter((k) => k.startsWith(`${wp}/`));
+    for (const k of runs) delete pie[k];
+    if (keys.length || runs.length) this.save();
     return keys.length;
   }
 

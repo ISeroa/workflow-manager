@@ -1,7 +1,7 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, powerMonitor, shell } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Activity, CommitRequest, FixAction, IpcResult, LocalSettings, PathKind, PrRequest, RebaseMode, ThemeChoice, ReviseRequest, RunEventMessage, VerifyEventMessage, ViewerKind, ViewState } from '../shared/types.js';
+import type { Activity, CommitRequest, DesignEdit, FixAction, IpcResult, LocalSettings, PathKind, PieModel, PrRequest, RebaseMode, ThemeChoice, ReviseRequest, RunEventMessage, RunOptions, VerifyEventMessage, ViewerKind, ViewState } from '../shared/types.js';
 import { findTools, runDoctor } from '../core/doctor.js';
 import { refreshPath, runFix } from '../core/installer.js';
 import { UserError, WorkflowService } from '../core/service.js';
@@ -17,6 +17,10 @@ import { runRecoverySmoke } from './smoke-recovery.js';
 import { runPrTitleSmoke } from './smoke-prtitle.js';
 import { runGuideSmoke } from './smoke-guide.js';
 import { runFollowupSmoke } from './smoke-followup.js';
+import { runDesignSmoke } from './smoke-design.js';
+import { runResumeSmoke } from './smoke-resume.js';
+import { runReviewSmoke } from './smoke-review.js';
+import { runPieSmoke } from './smoke-pie.js';
 
 // 스모크 테스트로 켜졌으면 테스트 모드: 실제(유료) Claude·로그인을 쓰지 않는다 (WF_CLAUDE_EXE에 fake가 없으면 실패).
 if (process.argv.some((a) => a.startsWith('--smoke'))) {
@@ -40,6 +44,8 @@ async function wrap<T>(fn: () => Promise<T> | T): Promise<IpcResult<T>> {
 
 /** 별도 창(읽기 전용)에서도 부를 수 있는 조회 전용 호출. 나머지 변경 조작은 본창에서만 받는다. */
 const VIEWER_ALLOWED = new Set(['wf:snapshot', 'wf:changes', 'wf:runLog', 'wf:settings']);
+
+const asRunOptions = (o: unknown): RunOptions => ({ autoResume: (o as RunOptions | undefined)?.autoResume === true, codexReview: (o as RunOptions | undefined)?.codexReview === true });
 
 const asMode = (m: unknown): RebaseMode => (m === 'parent' || m === 'target' ? m : 'base');
 
@@ -121,13 +127,18 @@ function registerIpc() {
   handle('wf:branches', () => wrap(() => service.branchView()));
   handle('wf:switchBranch', (_e, name: string) => wrap(() => service.switchBranch(String(name))));
   handle('wf:commitPlan', (_e, wp: string) => wrap(() => service.commitPlan(wp)));
-  handle('wf:start', (_e, wp: string, ct: string) => wrap(async () => (await service.start(wp, ct), null)));
-  handle('wf:restart', (_e, wp: string, ct: string, expected: string) => wrap(async () => (await service.restart(wp, ct, String(expected)), null)));
+  handle('wf:start', (_e, wp: string, ct: string, opts?: RunOptions) => wrap(async () => (await service.start(wp, ct, asRunOptions(opts)), null)));
+  handle('wf:restart', (_e, wp: string, ct: string, expected: string, opts?: RunOptions) =>
+    wrap(async () => (await service.restart(wp, ct, String(expected), asRunOptions(opts)), null)),
+  );
+  handle('wf:cancelResume', (_e, wp: string, ct: string, id: string) => wrap(() => (service.cancelResume(String(wp), String(ct), String(id)), null)));
   handle('wf:revise', (_e, wp: string, ct: string, req: ReviseRequest) => wrap(async () => (await service.revise(wp, ct, req), null)));
   handle('wf:cancel', () => wrap(() => (service.cancel(), null)));
   handle('wf:changes', (_e, wp: string, ct: string) => wrap(() => service.changes(wp, ct)));
   handle('wf:verify', (_e, wp: string, scope: string) => wrap(async () => (await service.verify(wp, scope), null)));
   handle('wf:cancelVerify', () => wrap(() => (service.cancelVerify(), null)));
+  handle('wf:retryCodexReview', (_e, wp: string, ct: string) => wrap(async () => (await service.retryCodexReview(String(wp), String(ct)), null)));
+  handle('wf:cancelCodexReview', () => wrap(() => (service.cancelCodexReview(), null)));
   handle('wf:commit', (_e, wp: string, ct: string, req: CommitRequest) => wrap(() => service.commit(wp, ct, req)));
   handle('wf:fetch', () => wrap(async () => (await service.fetch(), null)));
   handle('wf:push', (_e, wp: string) => wrap(() => service.push(wp)));
@@ -146,8 +157,35 @@ function registerIpc() {
   handle('wf:checkGuide', (_e, wp: string, step: string, index: number, checked: boolean) =>
     wrap(() => service.checkGuide(String(wp), String(step), Number(index), checked === true)),
   );
+  handle('wf:modelUsage', (_e, model: PieModel) => wrap(() => service.modelUsage(model === 'codex' ? 'codex' : 'claude')));
+  handle('wf:pieCheck', (_e, wp: string, step: string, index: number) => wrap(() => service.pieCheck(String(wp), String(step), Number(index))));
+  handle('wf:pieStart', (_e, wp: string, step: string, index: number, model: PieModel) =>
+    wrap(async () => (await service.pieStart(String(wp), String(step), Number(index), model), null)),
+  );
+  handle('wf:pieCancel', () => wrap(async () => (await service.pieCancel(), null)));
+  handle('wf:pieCapture', (_e, wp: string, step: string, index: number, evidence: string) => wrap(() => service.pieCapture(String(wp), String(step), Number(index), String(evidence))));
   handle('wf:copyText', (_e, text: string) => wrap(() => (clipboard.writeText(String(text)), null)));
   handle('wf:createPr', (_e, wp: string, req: PrRequest) => wrap(() => service.createPr(wp, req)));
+  handle('wf:codexStatus', () => wrap(() => service.design.codex.status(service.repoRoot)));
+  const repo = () => {
+    if (!service.repoRoot) throw new UserError('먼저 저장소를 선택하세요.');
+    return service.repoRoot;
+  };
+  handle('wf:designList', () => wrap(() => service.design.list(repo())));
+  handle('wf:designCreate', () => wrap(() => service.designCreate()));
+  handle('wf:designOpen', (_e, id: string) => wrap(() => service.design.view(repo(), String(id))));
+  handle('wf:designDelete', (_e, id: string) => wrap(() => (service.design.remove(repo(), String(id)), null)));
+  handle('wf:designSend', (_e, id: string, text: string) => wrap(() => service.designSend(String(id), String(text))));
+  handle('wf:designCancel', (_e, id: string) => wrap(() => (service.design.cancel(String(id)), null)));
+  handle('wf:designEdit', (_e, id: string, edit: DesignEdit) => {
+    const s = (v: unknown) => (typeof v === 'string' ? v : undefined);
+    const file = edit?.file ? { name: String(edit.file.name), text: String(edit.file.text) } : undefined;
+    return wrap(() => service.design.edit(repo(), String(id), { rev: Number(edit?.rev), file, wp: s(edit?.wp), branch: s(edit?.branch), base: s(edit?.base) }));
+  });
+  handle('wf:designCheck', (_e, id: string) => wrap(() => service.designCheck(String(id))));
+  handle('wf:designRegister', (_e, id: string, x: { rev: number; baseHash: string }) =>
+    wrap(() => service.designRegister(String(id), { rev: Number(x?.rev), baseHash: String(x?.baseHash) })),
+  );
   handle('wf:doctor', () => wrap(() => runDoctor(service.repoRoot)));
   handle('wf:fix', (_e, action: FixAction) =>
     wrap(async () => {
@@ -282,13 +320,17 @@ function createWindow() {
 
 /**
  * 본창 종료 정책: 실행 중인 작업을 조용히 잃지 않는다.
- * - Claude·검증: 확인을 받고, 종료를 고르면 중단한 뒤 닫는다 (기록·로그는 남는다).
+ * - Claude·검증·Codex 검토·설계 응답·PIE 위임: 확인을 받고, 종료를 고르면 중단한 뒤 닫는다 (기록·로그는 남는다).
  * - Commit·Push 등 Git 작업: 도중에 끊으면 저장소가 어중간해질 수 있어 끝날 때까지 닫지 않는다.
  */
 function confirmCloseWithWork(w: BrowserWindow): boolean {
   const acts = service.activities;
-  if (!acts.length) return true;
-  const lines = acts.map((a) => `· ${a.label}${a.wp ? ` (${a.wp}${a.target ? ` / ${a.target}` : ''})` : ''}`).join('\n');
+  const designs = service.design.runningTitles;
+  if (!acts.length && !designs.length) return true;
+  const lines = [
+    ...acts.map((a) => `· ${a.label}${a.wp ? ` (${a.wp}${a.target ? ` / ${a.target}` : ''})` : ''}`),
+    ...designs.map((t) => `· Codex 설계 응답 받는 중 (${t})`),
+  ].join('\n');
   const git = acts.filter((a) => !a.cancellable);
   if (git.length) {
     dialog.showMessageBoxSync(w, {
@@ -304,7 +346,7 @@ function confirmCloseWithWork(w: BrowserWindow): boolean {
     type: 'warning',
     title: 'Workflow Manager',
     message: '실행 중인 작업이 있어요. 앱을 닫으면 작업을 중단해요.',
-    detail: `${lines}\n\n중단해도 Claude 세션 기록과 로그는 남고, 다음에 변경을 검토하거나 추가 작업을 지시할 수 있어요.`,
+    detail: `${lines}\n\n${acts.length ? '중단해도 Claude 세션 기록과 로그는 남고, 다음에 변경을 검토하거나 추가 작업을 지시할 수 있어요.' : ''}${designs.length ? `${acts.length ? '\n' : ''}받는 중인 설계 응답은 사라지고, 지금까지의 대화와 초안은 남아요.` : ''}`,
     buttons: ['계속 실행 (닫지 않음)', '중단하고 닫기'],
     defaultId: 0,
     cancelId: 0,
@@ -313,6 +355,7 @@ function confirmCloseWithWork(w: BrowserWindow): boolean {
   try {
     if (acts.some((a) => a.kind === 'claude')) service.cancel();
     if (acts.some((a) => a.kind === 'verify')) service.cancelVerify();
+    if (acts.some((a) => a.kind === 'review')) service.cancelCodexReview();
   } catch {
     /* 이미 끝났으면 무시 */
   }
@@ -334,6 +377,20 @@ app.whenReady().then(async () => {
   service.on('run-event', (msg: RunEventMessage) => broadcast('wf:run-event', msg));
   service.on('verify-event', (msg: VerifyEventMessage) => broadcast('wf:verify-event', msg));
   service.on('activity', (list: Activity[]) => broadcast('wf:activity', list));
+  service.design.on('change', (id: string) => broadcast('wf:design-changed', id));
+  service.on('resume-changed', () => broadcast('wf:resume-changed', null));
+  service.on('pie-changed', () => broadcast('wf:pie-changed', null));
+  // 절전 중에는 타이머가 멈추므로 깨어나면 예약을 바로 다시 확인한다.
+  powerMonitor.on('resume', () => void service.checkResume());
+  app.on('will-quit', (e) => {
+    // 앱이 시작한 PIE를 에디터에 남기지 않도록 정리를 마친 뒤 끝낸다.
+    if (service.activities.some((a) => a.kind === 'pie')) {
+      e.preventDefault();
+      void service.prepareQuit().then(() => app.quit());
+      return;
+    }
+    service.dispose();
+  });
   registerIpc();
   createWindow();
   if (process.argv.includes('--smoke')) runSmoke(win!, service);
@@ -347,6 +404,10 @@ app.whenReady().then(async () => {
   if (process.argv.includes('--smoke-prtitle')) runPrTitleSmoke(win!, service);
   if (process.argv.includes('--smoke-guide')) runGuideSmoke(win!, service);
   if (process.argv.includes('--smoke-followup')) runFollowupSmoke(win!, service);
+  if (process.argv.includes('--smoke-resume')) runResumeSmoke(win!, service);
+  if (process.argv.includes('--smoke-review')) runReviewSmoke(win!, service);
+  if (process.argv.includes('--smoke-pie')) runPieSmoke(win!, service);
+  if (process.argv.includes('--smoke-design')) runDesignSmoke(win!, service);
 });
 
 app.on('window-all-closed', () => app.quit());

@@ -9,6 +9,7 @@ import {
   type ViewState,
   type ChangedFile,
   type ChangesView,
+  type CodexReviewView,
   type CheckResult,
   type ConversationSession,
   type DoctorCheck,
@@ -37,7 +38,9 @@ import {
   type WfApi,
 } from '../shared/types';
 import { checkPrTitle } from '../shared/prtitle';
+import { PieDialog, PieResult } from './Pie';
 import { Composer, Conversation } from './Conversation';
+import { DesignPanel } from './Design';
 
 declare global {
   interface Window {
@@ -133,6 +136,7 @@ export function applyFonts(st: Pick<LocalSettings, 'uiFontSize' | 'codeFontSize'
 
 /** CT 상태 배지. 실행 결과가 실패면 검토 필요 대신 실패로 보여 준다. 색만이 아니라 기호·문구를 함께 쓴다. */
 function stateBadge(t: TaskView): { cls: string; text: string } {
+  if (t.state === 'review' && t.session?.resume) return { cls: 'warn', text: '⏸ 한도 초기화 대기' };
   if (t.state === 'review' && (t.session?.lastOutcome === 'error' || t.session?.lastOutcome === 'timeout')) {
     return { cls: 'fail', text: `✕ ${OUTCOME_LABEL[t.session.lastOutcome]} · 검토 필요` };
   }
@@ -332,12 +336,12 @@ export function ActivityBar(p: { list: Activity[]; now: number; onShow?: (a: Act
             )}
             {a.detail && <span className="mono faint">{a.detail}</span>}
             <span data-testid="activity-elapsed">경과 {fmtElapsed(p.now - a.startedAt)}</span>
-            {(a.kind === 'claude' || a.kind === 'verify') && (
+            {(a.kind === 'claude' || a.kind === 'verify' || a.kind === 'review' || a.kind === 'pie') && (
               <span className="muted" data-testid="activity-output">
                 {a.lastOutputAt ? `마지막 출력 ${fmtAgo(p.now - a.lastOutputAt)}` : '아직 출력 없음'}
               </span>
             )}
-            {(a.kind === 'claude' || a.kind === 'verify') && p.now - quiet > QUIET_HINT_MS && (
+            {(a.kind === 'claude' || a.kind === 'verify' || a.kind === 'review') && p.now - quiet > QUIET_HINT_MS && (
               <span className="faint">출력이 없어도 작업 중일 수 있어요</span>
             )}
             <span className="spacer" />
@@ -346,7 +350,7 @@ export function ActivityBar(p: { list: Activity[]; now: number; onShow?: (a: Act
             )}
             {p.onCancel && a.cancellable && (
               <button className="small danger" onClick={() => p.onCancel!(a)} disabled={p.cancelBusy} data-testid={`activity-cancel-${a.kind}`}>
-                {a.kind === 'claude' ? '중단' : '검증 중단'}
+                {a.kind === 'claude' ? '중단' : a.kind === 'review' ? '검토 취소' : a.kind === 'pie' ? 'PIE 취소' : '검증 중단'}
               </button>
             )}
           </div>
@@ -401,6 +405,9 @@ export function App() {
   const [changesLoading, setChangesLoading] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [approvals, setApprovals] = useState<Record<string, Approval>>({});
+  // 한도 초기화 후 자동 재개 선택. 저장하지 않고, 한 번 실행하면 다시 꺼진다.
+  const [autoResume, setAutoResume] = useState<Record<string, boolean>>({});
+  const [codexReview, setCodexReview] = useState<Record<string, boolean>>({});
   const [marks, setMarks] = useState<Record<string, Marks>>({});
   const [chat, setChat] = useState<{ key: string; sessions: ConversationSession[] } | null>(null);
   const [chatTick, setChatTick] = useState(0);
@@ -437,6 +444,7 @@ export function App() {
   const [activities, setActivities] = useState<Activity[]>([]);
   // 브랜치 변경 패널: null이면 닫힘, view가 null이면 확인 중
   const [branchPanel, setBranchPanel] = useState<{ view: BranchSwitchView | null } | null>(null);
+  const [designOpen, setDesignOpen] = useState(false);
   const [now, setNow] = useState(Date.now());
   // 선택 복원을 마친 저장소. 복원 전에는 선택을 저장하지 않는다.
   const restoredRoot = useRef<string | null>(null);
@@ -533,6 +541,17 @@ export function App() {
     />
   );
 
+  // 시작 직후 자동 재개처럼 갱신이 겹치면 응답 순서가 바뀔 수 있다. 이미 반영한 것보다 먼저 요청한 상태는 버린다.
+  const snapAsked = useRef(0);
+  const snapApplied = useRef(0);
+  const readSnapshot = useCallback(async () => {
+    const seq = ++snapAsked.current;
+    const r = await window.wf.snapshot();
+    const stale = seq < snapApplied.current;
+    if (r.ok && !stale) snapApplied.current = seq;
+    return { r, stale };
+  }, []);
+
   /**
    * 연결된 PR 상태를 GitHub에서 확인한다. 화면을 막지 않도록 기다리지 않고, 끝나면 목록만 다시 읽는다.
    * 서비스가 중복 호출을 하나로 합친다. 조회 실패는 WP별 기록에 남고 오류 배너로 띄우지 않는다.
@@ -542,16 +561,17 @@ export function App() {
     window.wf
       .checkPrs()
       .then(async () => {
-        const s = await window.wf.snapshot();
-        if (s.ok && s.data) setSnap(s.data);
+        const { r, stale } = await readSnapshot();
+        if (r.ok && r.data && !stale) setSnap(r.data);
       })
       .finally(() => setPrChecking(false));
-  }, []);
+  }, [readSnapshot]);
 
   const refresh = useCallback(async () => {
-    const s = await call(window.wf.snapshot(), setError);
+    const { r, stale } = await readSnapshot();
+    const s = await call(Promise.resolve(r), setError);
     setLoaded(true);
-    if (s === undefined) return;
+    if (s === undefined || stale) return;
     setSnap(s);
     setActivities(s?.activities ?? []);
     if (!s) {
@@ -577,7 +597,7 @@ export function App() {
       if (prev && s.completed.some((c) => c.id === prev.wp)) return { wp: prev.wp, ct: PACKAGE_SCOPE };
       return pickDefault(s);
     });
-  }, [startPrCheck]);
+  }, [startPrCheck, readSnapshot]);
 
   useEffect(() => {
     refresh();
@@ -630,6 +650,10 @@ export function App() {
       }),
     [refresh],
   );
+
+  // 자동 재개 예약이 생기거나 끝나면 (이 창에서 누른 것이 없어도) 상태를 다시 읽는다.
+  useEffect(() => window.wf.onResumeChange(() => void refresh()), [refresh]);
+  useEffect(() => window.wf.onPieChange(() => void refresh()), [refresh]);
 
   // 다른 창에서 바꾼 테마·글자 설정을 반영한다.
   useEffect(
@@ -813,6 +837,9 @@ export function App() {
     d.ahead = String(snap?.remote?.ahead ?? '');
     d.branch = snap?.branch ?? '';
   }, [task, changes, changesLoading, busy, snap, isPrSel]);
+
+  /** [대신 맡기기]를 누른 PIE 항목 */
+  const [pieItem, setPieItem] = useState<{ wp: string; step: string; index: number } | null>(null);
 
   const act = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -1090,6 +1117,21 @@ export function App() {
       await refresh();
     });
 
+  /** 설계 초안을 새 브랜치에 등록하고, 이어서 할 계획 Commit과 첫 CT를 보여 준다. */
+  const registerDesign = (id: string, expected: { rev: number; baseHash: string }) =>
+    act(async () => {
+      const r = await call(window.wf.designRegister(id, expected), setError);
+      await refresh();
+      if (!r) return;
+      setNotice(r.message);
+      setExpanded((x) => new Set(x).add(r.wp));
+      setSel({ wp: r.wp, ct: 'CT-001' });
+      setDesignOpen(false);
+    });
+
+  // 다른 WP·CT나 저장소를 고르면 설계 화면을 닫는다.
+  useEffect(() => setDesignOpen(false), [sel?.wp, sel?.ct, snap?.root]);
+
   /** Push 전에 방식을 확인한다. Rebase로 이력이 바뀌었으면 별도 승인 화면을 띄운다. */
   const push = (wp: string) =>
     act(async () => {
@@ -1224,7 +1266,18 @@ export function App() {
         delete n[selKey];
         return n;
       });
-      await call(window.wf.start(sel.wp, sel.ct), runError);
+      if ((await call(window.wf.start(sel.wp, sel.ct, { autoResume: !!autoResume[viewKey], codexReview: !!codexReview[viewKey] }), runError)) !== undefined) resetRunOptions();
+      await refresh();
+    });
+
+  const resetRunOptions = () => {
+    setAutoResume(({ [viewKey]: _, ...rest }) => rest);
+    setCodexReview(({ [viewKey]: _, ...rest }) => rest);
+  };
+  const cancelResume = (id: string) =>
+    sel &&
+    act(async () => {
+      await call(window.wf.cancelResume(sel.wp, sel.ct, id), setError);
       await refresh();
     });
 
@@ -1248,7 +1301,10 @@ export function App() {
         delete n[selKey];
         return n;
       });
-      if ((await call(window.wf.restart(sel.wp, sel.ct, sessionId), runError)) !== undefined) setNotice('이전 세션은 보관하고 새 세션으로 다시 실행했어요.');
+      if ((await call(window.wf.restart(sel.wp, sel.ct, sessionId, { autoResume: !!autoResume[viewKey], codexReview: !!codexReview[viewKey] }), runError)) !== undefined) {
+        resetRunOptions();
+        setNotice('이전 세션은 보관하고 새 세션으로 다시 실행했어요.');
+      }
       await refresh();
     });
 
@@ -1280,6 +1336,14 @@ export function App() {
     act(async () => {
       await call(window.wf.verify(sel.wp, sel.ct), setError);
       // 검증 중 상태를 바로 반영해 Commit 버튼이 잠깐이라도 열리지 않게 한다.
+      await refresh();
+    });
+  const cancelPie = () => act(async () => void (await call(window.wf.pieCancel(), setError)));
+  const cancelCodexReview = () => act(async () => void (await call(window.wf.cancelCodexReview(), setError)));
+  const retryCodexReview = () =>
+    sel &&
+    act(async () => {
+      await call(window.wf.retryCodexReview(sel.wp, sel.ct), setError);
       await refresh();
     });
   const cancelVerify = () => act(async () => void (await call(window.wf.cancelVerify(), setError)));
@@ -1381,7 +1445,9 @@ export function App() {
   const clean = changes ? !changes.dirty : snap.clean;
   const dirtyFiles = changes ? changes.files.map((f) => f.path) : snap.dirtyFiles;
   const running = !!snap.running;
-  const idle = !busy && !running && !snap.verifying && !snap.gitOp && activities.length === 0;
+  const idle = !busy && !running && !snap.verifying && !snap.gitOp && activities.every((a) => a.kind === 'review' || a.kind === 'pie'); // Codex 검토와 PIE 위임은 작업 트리를 바꾸지 않으므로 다른 작업을 막지 않는다.
+  const pieBusy = activities.some((a) => a.kind === 'pie');
+  const pieView = pieItem && snap.packages.find((p) => p.id === pieItem.wp)?.guide?.find((s) => s.id === pieItem.step)?.items[pieItem.index];
   const currentPkg = snap.packages.find((p) => p.isCurrentBranch);
   const currentPushGuide = currentPkg?.guide?.find((st) => st.due && !st.complete);
   const rv = snap.remote;
@@ -1474,12 +1540,16 @@ export function App() {
         <button onClick={openRepo} disabled={!idle}>저장소 변경</button>
       </div>
 
+      {pieItem && pieView?.pie && (
+        <PieDialog {...pieItem} item={pieView} onClose={() => setPieItem(null)} />
+      )}
+
       <div>
         <ActivityBar
           list={activities}
           now={now}
           onShow={(a) => a.wp && a.target && setSel({ wp: a.wp, ct: a.target })}
-          onCancel={(a) => (a.kind === 'claude' ? cancel() : cancelVerify())}
+          onCancel={(a) => (a.kind === 'claude' ? cancel() : a.kind === 'review' ? cancelCodexReview() : a.kind === 'pie' ? cancelPie() : cancelVerify())}
         />
         {viewOpen && (
           <div className="view-settings" data-testid="view-settings">
@@ -1542,9 +1612,10 @@ export function App() {
       </div>
 
       <div className="main">
-        <div className="tree">
+        <div className="tree" onClick={(e) => (e.target as HTMLElement).closest('.ct-row') && setDesignOpen(false)}>
           <div className="tree-head">
             <span className="title">Work Package</span>
+            <button className="primary" onClick={() => setDesignOpen(true)} title="Codex와 새 WP를 설계해요" data-testid="design-open">새 WP</button>
             <button onClick={() => setExpanded(new Set(snap.packages.map((p) => p.id)))} data-testid="expand-all" title="모든 WP 펼치기">전체 펼치기</button>
             <button onClick={() => setExpanded(new Set())} data-testid="collapse-all" title="모든 WP 접기">전체 접기</button>
             <button
@@ -1599,7 +1670,9 @@ export function App() {
         </div>
 
         <div className="detail">
-          {sel && !pkg && snap.completed.some((c) => c.id === sel.wp) ? (
+          {designOpen ? (
+            <DesignPanel key={snap.root} repoState={snap} idle={idle} onRegister={registerDesign} onClose={() => setDesignOpen(false)} />
+          ) : sel && !pkg && snap.completed.some((c) => c.id === sel.wp) ? (
             <CompletedSummary c={snap.completed.find((c) => c.id === sel.wp)!} branch={snap.branch} />
           ) : !pkg || !sel ? (
             <div className="empty">왼쪽에서 Commit Task를 선택하세요.</div>
@@ -1639,6 +1712,10 @@ export function App() {
                   onCheck={(step, i, c) => checkGuide(pkg.id, step, i, c)}
                   onCopy={copyText}
                   busy={busy}
+                  onDelegate={(step, i) => setPieItem({ wp: pkg.id, step, index: i })}
+                  onCancelPie={cancelPie}
+                  canDelegate={idle && pkg.isCurrentBranch}
+                  pieBusy={pieBusy}
                 />
               }
             />
@@ -1671,6 +1748,10 @@ export function App() {
                 onCheck={(step, i, c) => checkGuide(pkg.id, step, i, c)}
                 onCopy={copyText}
                 busy={busy}
+                onDelegate={(step, i) => setPieItem({ wp: pkg.id, step, index: i })}
+                onCancelPie={cancelPie}
+                canDelegate={idle && pkg.isCurrentBranch}
+                pieBusy={pieBusy}
                 changes={task.state === 'review' ? changes : null}
                 onGoCommit={goCommit}
               />
@@ -1772,6 +1853,25 @@ export function App() {
                   </dl>
                 </div>
               </Section>
+
+              {task.state === 'review' && task.session?.resume && (
+                <div className="section" data-testid="resume-wait">
+                  <div className="body row">
+                    <span className="badge warn">⏸ 한도 초기화 대기</span>
+                    <span>
+                      <strong data-testid="resume-at">{fmtTime(new Date(task.session.resume.resumeAt).toISOString())}</strong>에 같은 Claude 세션으로 이어서 실행해요. 그때까지 파일·브랜치·작업
+                      정의를 바꾸지 마세요. 앱이 닫혀 있으면 다음에 열 때 확인해요.
+                    </span>
+                    <span className="spacer" />
+                    <button onClick={() => cancelResume(task.session!.resume!.id)} disabled={busy} data-testid="resume-cancel">자동 재개 취소</button>
+                  </div>
+                </div>
+              )}
+              {task.state === 'review' && task.session?.resumeNote && (
+                <div className="section" data-testid="resume-note">
+                  <div className="body warn-text">{task.session.resumeNote}</div>
+                </div>
+              )}
 
               {(task.state === 'review' || task.state === 'running' || !!chatSessions?.length) && (
                 <Section
@@ -1962,6 +2062,10 @@ export function App() {
                 />
               )}
 
+              {task.state === 'review' && changes?.codexReview && (
+                <CodexReviewPanel view={changes.codexReview} collapsed={collapsed} onToggle={toggleSection} onCancel={cancelCodexReview} onRetry={retryCodexReview} busy={busy} />
+              )}
+
               {task.state === 'review' && changes && (
                 <div className="section" data-testid="commit-area">
                   {changes.blockers.length > 0 && (
@@ -2018,6 +2122,10 @@ export function App() {
         prTitleOk={checkPrTitle(prTitle, pr?.titleRule).ok}
         onStartPackage={startPackage}
         onPush={push}
+        autoResume={!!autoResume[viewKey]}
+        onAutoResume={(v) => setAutoResume((prev) => ({ ...prev, [viewKey]: v }))}
+        codexReview={!!codexReview[viewKey]}
+        onCodexReview={(v) => setCodexReview((prev) => ({ ...prev, [viewKey]: v }))}
         onRun={run}
         onRestart={restart}
         onCommit={commit}
@@ -2179,6 +2287,11 @@ function GuideCards(p: {
   onCheck: (step: string, index: number, checked: boolean) => void;
   onCopy: (text: string) => void;
   busy: boolean;
+  /** pie 설정이 있는 항목의 [대신 맡기기] */
+  onDelegate: (step: string, index: number) => void;
+  onCancelPie: () => void;
+  canDelegate: boolean;
+  pieBusy: boolean;
   /** 이 CT의 현재 Git 변경 (before_commit 안내 카드에 에셋 감지 결과로 보여 줌) */
   changes?: ChangesView | null;
   /** [변경 검토하고 Commit]: 기존 Commit 영역으로 이동 */
@@ -2249,6 +2362,15 @@ function GuideCards(p: {
                         <span className="muted">기대 결과</span> {it.expected}
                       </div>
                       {it.restartEditor && <div className="warn-text">⟳ 에디터 종료 → 일반 빌드 → 에디터 재실행이 필요해요.</div>}
+                      {it.pie && !st.passed && !p.merged && (
+                        <div className="row">
+                          <button className="small" onClick={() => p.onDelegate(st.id, i)} disabled={p.busy || !st.due || !p.canDelegate || p.pieBusy} data-testid={`pie-open-${st.id}-${i}`}>
+                            대신 맡기기
+                          </button>
+                          <span className="faint">{p.pieBusy ? 'PIE 위임이 진행 중이에요.' : 'Claude나 Codex가 PIE를 실행해 결과를 보여 줘요.'}</span>
+                        </div>
+                      )}
+                      {it.pieRun && <PieResult key={it.pieRun.id} wp={p.wp} step={st.id} index={i} run={it.pieRun} onCancel={p.onCancelPie} />}
                       <label className="check">
                         <input
                           type="checkbox"
@@ -2646,6 +2768,7 @@ function VerifyPanel(p: {
     >
       <div className="body">
         {!p.view && <div className="faint">불러오는 중…</div>}
+        {p.view?.note && !p.verifying && <p className="warn-text" style={{ marginTop: 0 }} data-testid="verify-note">{p.view.note}</p>}
         {p.view && runItems.length === 0 && manualItems.length === 0 && <div className="faint">정의된 검증이 없어요.</div>}
         {runItems.map((item, i) => {
           const liveResult = liveActive ? p.live!.results[i] : undefined;
@@ -2682,6 +2805,70 @@ function VerifyPanel(p: {
           </div>
         )}
         {p.view?.logFile && !p.verifying && <div className="faint mono small-text">전체 로그: {p.view.logFile}</div>}
+      </div>
+    </Section>
+  );
+}
+
+const SEVERITY = { high: { cls: 'fail', text: '높음' }, medium: { cls: 'warn', text: '중간' }, low: { cls: 'plain', text: '낮음' } } as const;
+
+/** Codex 자동 코드 검토 결과. 참고용이며 Commit 조건을 바꾸지 않는다. '발견 사항 없음'과 '검토 실패'를 구분해 보여 준다. */
+function CodexReviewPanel(p: { view: CodexReviewView; collapsed: Set<SectionId>; onToggle: (id: SectionId) => void; onCancel: () => void; onRetry: () => void; busy: boolean }) {
+  const v = p.view;
+  const findings = v.findings ?? [];
+  const old = !v.fresh;
+  const badge = {
+    waiting: { cls: 'pending', text: '○ 대기' },
+    skipped: { cls: 'plain', text: '– 검토하지 않음' },
+    running: { cls: 'running', text: '◐ 검토 중' },
+    done: findings.length ? { cls: 'warn', text: `! 발견 사항 ${findings.length}` } : { cls: 'done', text: '✓ 발견 사항 없음' },
+    error: { cls: 'fail', text: '✕ 검토 실패' },
+    cancelled: { cls: 'plain', text: '– 중단됨' },
+  }[v.status];
+  return (
+    <Section
+      id="review"
+      title="Codex 코드 검토"
+      collapsed={p.collapsed}
+      onToggle={p.onToggle}
+      testId="codex-review"
+      summary={
+        <>
+          <span className={`badge ${old && v.status !== 'running' ? 'plain' : badge.cls}`} data-testid="codex-review-status">{badge.text}</span>
+          {old && <span className="badge warn" data-testid="codex-review-stale">! 낡음 (이후 변경됨)</span>}
+          {v.at && v.status !== 'running' && <span className="faint">{new Date(v.at).toLocaleTimeString()}</span>}
+        </>
+      }
+      actions={
+        v.status === 'running' ? (
+          <button className="danger" onClick={p.onCancel} data-testid="codex-review-cancel">검토 취소</button>
+        ) : (
+          v.canRetry && <button onClick={p.onRetry} disabled={p.busy} title="Codex에 같은 내용을 한 번 더 요청해요" data-testid="codex-review-retry">다시 검토</button>
+        )
+      }
+    >
+      <div className="body review-body">
+        {old && <div className="warn-text">검토를 시작한 뒤 파일이나 작업 정의가 바뀌었어요. 지금 내용에 대한 결과가 아니에요.</div>}
+        {v.status === 'running' && <div className="faint">Codex가 변경을 읽기 전용으로 검토하고 있어요.</div>}
+        {v.reason && (
+          <div className={v.status === 'error' ? 'err-text' : 'muted'} data-testid="codex-review-reason">
+            {v.reason}
+            {v.status === 'error' && ' Claude 변경과 검증 결과는 그대로예요. 변경을 직접 검토하세요.'}
+          </div>
+        )}
+        {v.summary && <div data-testid="codex-review-summary">{v.summary}</div>}
+        {findings.map((f, i) => (
+          <div className="finding" key={i} data-testid="codex-finding">
+            <div className="row">
+              <span className={`badge ${SEVERITY[f.severity].cls}`}>{SEVERITY[f.severity].text}</span>
+              <strong>{f.title}</strong>
+              <span className="mono faint">{f.file ? `${f.file}${f.line ? `:${f.line}` : ''}` : '위치 확인 안 됨'}</span>
+            </div>
+            <div className="finding-evidence">{f.evidence}</div>
+          </div>
+        ))}
+        {!!v.binaries?.length && <div className="faint">바이너리라 검토하지 않은 파일: {v.binaries.join(', ')}</div>}
+        {v.status === 'done' && <div className="faint">참고용 결과예요. 코드 수정이나 Commit은 자동으로 하지 않아요.</div>}
       </div>
     </Section>
   );
@@ -2807,7 +2994,7 @@ function PrPanel(p: {
 export function LogLine({ e }: { e: RunEvent }) {
   switch (e.type) {
     case 'started':
-      return <div className="line faint">{e.resume ? '— 같은 세션으로 추가 작업 —' : `— 새 세션 ${e.sessionId.slice(0, 8)} —`}</div>;
+      return <div className="line faint">{e.auto ? '— 한도 초기화 후 같은 세션으로 자동 재개 —' : e.resume ? '— 같은 세션으로 추가 작업 —' : `— 새 세션 ${e.sessionId.slice(0, 8)} —`}</div>;
     case 'init':
       return e.model ? <div className="line faint">모델 {e.model}</div> : null;
     case 'tool':
@@ -2864,6 +3051,10 @@ function NextBar(p: {
   prTitleOk: boolean;
   onStartPackage: (wp: string) => void;
   onPush: (wp: string) => void;
+  autoResume: boolean;
+  onAutoResume: (v: boolean) => void;
+  codexReview: boolean;
+  onCodexReview: (v: boolean) => void;
   onRun: () => void;
   onRestart: (sessionId: string) => void;
   onCommit: () => void;
@@ -2873,6 +3064,18 @@ function NextBar(p: {
   const rv = snap.remote;
   let text = '';
   let button: React.ReactNode = null;
+  const runOptions = (
+    <>
+    <label className="check" title="사용량 한도에 걸리면 초기화된 뒤 같은 Claude 세션으로 이어서 실행해요. 이번 실행에만 적용돼요.">
+      <input type="checkbox" checked={p.autoResume} onChange={(e) => p.onAutoResume(e.target.checked)} disabled={!p.idle} data-testid="auto-resume" />
+      한도 초기화 후 자동 재개
+    </label>
+    <label className="check" title="자동 검증을 모두 통과하면 Codex가 변경을 읽기 전용으로 검토해요. 코드 수정이나 Commit은 하지 않아요. 이번 실행에만 적용돼요.">
+      <input type="checkbox" checked={p.codexReview} onChange={(e) => p.onCodexReview(e.target.checked)} disabled={!p.idle} data-testid="codex-review-option" />
+      Codex 자동 검토
+    </label>
+    </>
+  );
 
   if (snap.gitOp) {
     text =
@@ -2941,15 +3144,20 @@ function NextBar(p: {
       button = <button className="primary" onClick={() => p.onPush(pkg.id)} disabled={!p.idle} data-testid="push-next">Push</button>;
     } else text = `${task.id}를 Claude에게 맡길 준비가 됐어요.`;
     button ??= (
-      <button className="primary" onClick={p.onRun} disabled={!p.idle || !snap.clean} data-testid="run">
-        Claude 실행
-      </button>
+      <>
+        {runOptions}
+        <button className="primary" onClick={p.onRun} disabled={!p.idle || !snap.clean} data-testid="run">
+          Claude 실행
+        </button>
+      </>
     );
   } else if (task.state === 'review') {
     const c = p.changes;
     const s = task.session;
     const retry = s?.retry;
-    if (retry && !retry.blockers.length) {
+    if (s?.resume) text = '사용량 한도에 걸려 초기화를 기다리고 있어요. 직접 이어가려면 [추가 작업]을 보내거나 예약을 취소하세요.';
+    else if (s?.resumeNote) text = '자동으로 이어가지 않아요. 위 안내를 확인하고 변경을 검토하거나 추가 작업을 지시하세요.';
+    else if (retry && !retry.blockers.length) {
       // 실패한 기록만 남고 변경이 없는 경우(인증 실패 등): 추가 작업(resume)으로는 복구되지 않을 수 있어 새 세션 재실행을 안내한다.
       const how = s!.lastOutcome ? `${OUTCOME_LABEL[s!.lastOutcome]} 상태로 끝났어요` : '끝나지 못했어요';
       text = `Claude 실행이 ${how}. 로그인 문제였다면 환경 점검에서 로그인한 뒤 [새 세션으로 다시 실행]하세요. 이전 세션과 로그는 보관돼요.`;
@@ -2958,9 +3166,12 @@ function NextBar(p: {
     else if (c && c.protectedFiles.length) text = '보호 경로 변경이 직접 작업한 것인지 확인하고 체크하세요.';
     else if (c && c.needsOutOfScopeApproval) text = '범위 밖 변경을 확인하고 승인하세요.';
     else if (!p.manualOk) text = '사람이 확인할 항목을 체크하세요.';
+    else if (c?.codexReview?.status === 'running') text = 'Codex가 변경을 검토하고 있어요. 결과를 기다리거나 지금 Commit을 승인할 수 있어요.';
+    else if (c?.codexReview?.fresh && c.codexReview.findings?.length) text = `Codex 발견 사항 ${c.codexReview.findings.length}건을 확인한 뒤 Commit을 승인하세요.`;
     else text = '변경과 검증 결과를 검토한 뒤 Commit을 승인하세요.';
     button = (
       <>
+        {retry && !retry.blockers.length && runOptions}
         {retry && (
           <button
             className={retry.blockers.length ? undefined : 'primary'}

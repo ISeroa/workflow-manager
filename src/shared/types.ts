@@ -9,7 +9,7 @@ export type ThemeChoice = 'system' | 'light' | 'dark';
 export const FONT_LIMITS = { ui: { min: 12, max: 22, def: 14 }, code: { min: 11, max: 22, def: 13 } } as const;
 
 /** 상세 화면에서 접을 수 있는 영역 */
-export type SectionId = 'def' | 'chat' | 'log' | 'diff' | 'verify';
+export type SectionId = 'def' | 'chat' | 'log' | 'diff' | 'verify' | 'review';
 
 /** 저장소별 화면 펼침 상태 */
 export interface ViewState {
@@ -199,6 +199,34 @@ export interface VerifyView {
   passed: boolean;
   at?: string;
   logFile?: string;
+  /** 자동 검증을 시작하지 못했거나 결과를 인정하지 않은 이유 */
+  note?: string;
+}
+
+/** Codex 코드 검토의 발견 사항. file·line은 확인할 수 있을 때만 있다. */
+export interface CodexFinding {
+  severity: 'high' | 'medium' | 'low';
+  file?: string;
+  line?: number;
+  title: string;
+  evidence: string;
+}
+
+/** CT 자동 코드 검토의 상태와 결과. Commit 조건에는 영향을 주지 않는다. */
+export interface CodexReviewView {
+  /** waiting: 앞 단계가 끝나면 시작함, skipped: 조건이 맞지 않아 시작하지 않음, done: 결과 있음(발견 사항이 없을 수도 있음), error: 검토 자체가 실패 */
+  status: 'waiting' | 'skipped' | 'running' | 'done' | 'error' | 'cancelled';
+  /** 지금 작업 트리와 CT 계약에 대한 검토인지 */
+  fresh: boolean;
+  /** 기다리거나 시작하지 않은 이유, 실패·중단한 이유 */
+  reason?: string;
+  summary?: string;
+  findings?: CodexFinding[];
+  /** 내용을 볼 수 없어 검토하지 않은 바이너리 파일 */
+  binaries?: string[];
+  at?: string;
+  /** 결과를 받지 못했고, 같은 내용으로 다시 요청할 수 있음 */
+  canRetry?: boolean;
 }
 
 export type VerifyEvent =
@@ -241,8 +269,35 @@ export interface TaskView {
     retry?: { blockers: string[] };
     /** 이 CT에서 보관된 이전 세션 수 */
     archived?: number;
+    /** 사용량 한도 초기화를 기다리는 자동 재개 예약 */
+    resume?: ResumeView;
+    /** 자동 재개를 예약하지 않았거나 예약을 끝낸 이유 */
+    resumeNote?: string;
   };
 }
+
+/** 한도 초기화 후 자동 재개 예약 */
+export interface ResumeView {
+  /** 예약 id. 취소할 때 화면에서 본 예약인지 확인한다. */
+  id: string;
+  /** Claude가 알려 준 한도 초기화 시각과 실제로 이어갈 시각 (epoch ms) */
+  resetsAt: number;
+  resumeAt: number;
+}
+
+/** 이번 CT 실행에만 적용하는 선택 */
+export interface RunOptions {
+  /** 한도 초기화 후 같은 세션으로 자동 재개 */
+  autoResume?: boolean;
+  /** 자동 검증을 통과하면 Codex로 변경을 검토 (읽기 전용) */
+  codexReview?: boolean;
+}
+
+/**
+ * 실행이 멈춘 원인. limit: 사용량 한도 거절이고 초기화 시각을 앎 (자동 재개 가능), limit-no-reset: 초기화 시각을 모름,
+ * credits: 크레딧 구매 필요, auth: 로그인 문제, session: 이어갈 세션을 찾지 못함, error: 그 밖의 오류
+ */
+export type RunStopReason = 'limit' | 'limit-no-reset' | 'credits' | 'auth' | 'session' | 'max-turns' | 'timeout' | 'cancelled' | 'error';
 
 export interface RemoteView {
   hasRemote: boolean;
@@ -322,6 +377,119 @@ export interface PackageView {
   guide?: GuideStepView[];
 }
 
+export type PieModel = 'claude' | 'codex';
+export type PieNetMode = 'standalone' | 'listen_server' | 'dedicated_server';
+
+/** PIE에서 넣어도 되는 입력. 모델은 여기 적힌 id만 고를 수 있다. */
+export interface PieInput {
+  id: string;
+  action: string;
+  value: { x?: number; y?: number; z?: number };
+  holdMs: number;
+}
+
+/** editor-guide.yaml item의 pie 설정 */
+export interface PieSpec {
+  map: string;
+  netMode: PieNetMode;
+  /** 서버(또는 단독 실행) 외 클라이언트 수 */
+  clients: number;
+  inputs: PieInput[];
+  steps: string[];
+  /** 확인할 조건. on은 관찰할 쪽 (server, client1 …, standalone) */
+  expect: { id: string; on: string; text: string }[];
+}
+
+/** 관찰할 수 있는 PIE 월드. 순서가 NarshaMCP의 client_id와 같다. */
+export const pieSides = (s: Pick<PieSpec, 'netMode' | 'clients'>): string[] =>
+  s.netMode === 'standalone' ? ['standalone'] : ['server', ...Array.from({ length: s.clients }, (_, i) => `client${i + 1}`)];
+
+/** 앱이 실제로 수행한 PIE 도구 호출 하나 */
+export interface PieEvidence {
+  id: string;
+  label: string;
+  /** 관찰하거나 입력한 쪽. 로그처럼 나눌 수 없으면 없음 */
+  side?: string;
+  /** 조건의 근거로 쓸 수 있는 관찰인지 (시작·입력은 아님) */
+  observe: boolean;
+  ok: boolean;
+  /** 기다린 조건이 맞지 않았으면 false */
+  met?: boolean;
+  detail: string;
+  at: string;
+  capture?: boolean;
+}
+
+export type PieVerdict = 'pass' | 'fail' | 'unknown';
+
+export interface PieCondition {
+  id: string;
+  on: string;
+  text: string;
+  result: PieVerdict;
+  observed?: string;
+  /** 확인 불가인 이유 */
+  reason?: string;
+  evidence: string[];
+}
+
+/** PIE 위임 실행 한 번. 결과를 보여 주기만 하고 확인 체크나 Commit·Push 조건을 바꾸지 않는다. */
+export interface PieRunView {
+  id: string;
+  model: PieModel;
+  status: 'running' | PieVerdict | 'cancelled';
+  startedAt: string;
+  finishedAt?: string;
+  summary?: string;
+  /** 확인하지 못했거나 멈춘 이유 */
+  reason?: string;
+  /** PIE를 정리하지 못했을 때 사용자가 할 일 */
+  cleanup?: string;
+  conditions: PieCondition[];
+  evidence: PieEvidence[];
+  /** 실행한 뒤 안내나 관련 작업이 바뀜 */
+  stale?: boolean;
+}
+
+/** 실행 전 에디터 상태 */
+export interface PieReady {
+  ready: boolean;
+  /** 지금 실행할 수 없는 이유 */
+  reason?: string;
+}
+
+export interface UsageWindow {
+  label: string;
+  /** 남은 비율(%). 없으면 확인 불가 */
+  remaining?: number;
+  /** 초기화 시각(epoch ms). 없으면 확인 불가 */
+  resetsAt?: number;
+  /** 초기화 시각이 지나 예전 값을 쓸 수 없음 */
+  expired?: boolean;
+  /** 이 구간의 한도에 도달함 */
+  limited?: boolean;
+  /** 이 구간을 확인한 시각. 전체 시각(at)과 다를 때만 있음 */
+  at?: number;
+}
+
+/** 모델별 사용량. 조회는 모델 요청을 보내지 않는다. */
+export interface ModelUsage {
+  model: PieModel;
+  login: 'in' | 'out' | 'unknown';
+  /** 로그인 방식이나 요금제 (계정 이름은 넣지 않는다) */
+  account?: string;
+  /** now: 방금 조회한 값, last: 마지막으로 확인한 값, none: 확인 불가 */
+  state: 'now' | 'last' | 'none';
+  limited: boolean;
+  windows: UsageWindow[];
+  /** 값을 조회했거나 관찰한 시각 */
+  at?: number;
+  /** query: 사용량 조회, event: Claude 실행 중 받은 한도 알림 */
+  source?: 'query' | 'event';
+  /** 최신 값을 얻지 못한 이유나 값의 범위 */
+  note?: string;
+}
+
 export interface GuideItemView {
   target?: string;
   action: string;
@@ -330,6 +498,10 @@ export interface GuideItemView {
   restartEditor: boolean;
   /** 사람이 확인했다고 체크함 (유효한 기록만) */
   checked: boolean;
+  /** 모델에게 맡길 수 있는 PIE 설정 */
+  pie?: PieSpec;
+  /** 마지막 위임 실행 */
+  pieRun?: PieRunView;
 }
 
 export interface GuideStepView {
@@ -372,7 +544,7 @@ export interface BranchSwitchView {
 }
 
 /** 이 앱이 지금 실제로 실행 중인 작업 종류 */
-export type ActivityKind = 'claude' | 'verify' | 'fetch' | 'commit' | 'push' | 'rebase' | 'switch' | 'pr';
+export type ActivityKind = 'claude' | 'verify' | 'review' | 'pie' | 'fetch' | 'commit' | 'push' | 'rebase' | 'switch' | 'pr';
 
 /**
  * 메인 프로세스 메모리에만 있는 실행 상태. 저장하지 않으므로 앱을 다시 켜면 비어 있다
@@ -391,7 +563,7 @@ export interface Activity {
   startedAt: number;
   /** 마지막으로 출력이 온 시각. 출력이 없는 작업(Commit 등)은 비어 있다. */
   lastOutputAt?: number;
-  /** 앱에서 중단을 지원하는 작업 (Claude, 검증) */
+  /** 앱에서 중단을 지원하는 작업 (Claude, 검증, Codex 검토, PIE 위임) */
   cancellable: boolean;
 }
 
@@ -433,7 +605,7 @@ export interface Denial {
 }
 
 export type RunEvent =
-  | { type: 'started'; sessionId: string; resume: boolean; prompt: string }
+  | { type: 'started'; sessionId: string; resume: boolean; prompt: string; /** 한도 초기화 후 자동 재개 */ auto?: boolean }
   | { type: 'init'; model?: string }
   | { type: 'tool'; name: string; target: string }
   | { type: 'tool-error'; name: string; message: string }
@@ -444,6 +616,10 @@ export type RunEvent =
       outcome: RunOutcome;
       exitCode: number | null;
       message?: string;
+      /** 성공이 아닐 때 멈춘 원인 */
+      reason?: RunStopReason;
+      /** reason이 limit일 때 한도 초기화 시각 (epoch ms) */
+      resetsAt?: number;
       resultText?: string;
       numTurns?: number;
       costUsd?: number;
@@ -493,6 +669,8 @@ export interface ChangesView {
   protectedFiles: string[];
   needsBinaryAck: boolean;
   verify: VerifyView;
+  /** 이 실행에서 Codex 자동 검토를 골랐거나 남은 검토 결과가 있을 때만 */
+  codexReview?: CodexReviewView;
   commitSubject: string;
   commitTrailers: string[];
 }
@@ -522,6 +700,8 @@ export interface RunRequest {
   /** 실패 로그를 첨부한 검증 이름 */
   attachedCheck?: string;
   allowPaths: string[];
+  /** 사용자의 요청이 아니라 한도 초기화 후 앱이 자동으로 이어간 실행 */
+  auto?: boolean;
 }
 
 /** 작업 대화의 실행 한 번: 요청과 Claude의 결과 */
@@ -583,7 +763,7 @@ export interface PrRequest {
 /** 환경 점검 항목을 앱 안에서 해결하는 동작 */
 export type FixAction =
   | { kind: 'winget'; tool: 'git' | 'gh' | 'claude' | 'node' }
-  | { kind: 'login'; tool: 'claude' | 'gh' }
+  | { kind: 'login'; tool: 'claude' | 'gh' | 'codex' }
   | { kind: 'git-identity'; name?: string; email?: string };
 
 export interface FixResult {
@@ -607,6 +787,97 @@ export interface DoctorCheck {
   pathCustom?: string;
 }
 
+/** Codex CLI 설치·로그인 상태 */
+export interface CodexStatus {
+  exe?: string;
+  loggedIn: boolean;
+  /** 로그인 방식과 요금제 (계정 이름은 넣지 않는다) */
+  account?: string;
+  /** 설계에 쓸 모델 */
+  model?: string;
+  /** 설정된 모델을 쓸 수 없는 이유와 해결 방법 */
+  modelError?: string;
+  error?: string;
+}
+
+/** 설계 대화 한 줄. note는 앱이 남긴 안내 (취소, 오류 등) */
+export interface DesignMessage {
+  role: 'user' | 'codex' | 'note';
+  text: string;
+  at: string;
+  /** 이 응답으로 초안이 만들어지거나 바뀜 */
+  planned?: boolean;
+  error?: boolean;
+}
+
+/** 실패한 등록 시도. 브랜치가 만들어졌는지와 재시도에 필요한 값 */
+export interface DraftAttempt {
+  branch: string;
+  base: string;
+  baseHash: string;
+  /** 이 시도가 로컬 브랜치를 만들었음 */
+  created: boolean;
+  error: string;
+  at: string;
+}
+
+export interface DesignSummary {
+  id: string;
+  wp: string;
+  title: string;
+  updatedAt: string;
+  running: boolean;
+  hasPlan: boolean;
+}
+
+/** 앱에 보관 중인 WP 초안. 등록 전에는 저장소에 아무것도 쓰지 않는다. */
+export interface DesignDraft {
+  id: string;
+  title: string;
+  /** 초안 내용이 바뀔 때마다 늘어난다 */
+  rev: number;
+  wp: string;
+  branch: string;
+  base: string;
+  messages: DesignMessage[];
+  /** WP 폴더 기준 경로 → 내용 */
+  files: Record<string, string>;
+  running: boolean;
+  /** 응답 중인 내용과 지금 하는 일 */
+  partial?: string;
+  activity?: string;
+  /** 응답을 받기 전에 앱이 끝남 */
+  interrupted?: boolean;
+  attempt?: DraftAttempt;
+}
+
+export interface DesignEdit {
+  /** 화면에서 본 초안 (그 사이 바뀌면 거부) */
+  rev: number;
+  file?: { name: string; text: string };
+  wp?: string;
+  branch?: string;
+  base?: string;
+}
+
+/** 등록 전 검사 결과 */
+export interface DesignCheck {
+  rev: number;
+  base: string;
+  /** 새 브랜치를 만들 기준 (예: origin/master)과 Commit */
+  baseRef?: string;
+  baseHash?: string;
+  /** 고를 수 있는 기준 브랜치 */
+  bases: string[];
+  /** 초안을 고쳐야 하는 문제 */
+  errors: string[];
+  warnings: string[];
+  /** 저장소 상태 때문에 지금 등록할 수 없는 이유 */
+  blockers: string[];
+  /** 지난 시도에서 만든 브랜치에 이어서 등록함 */
+  retry?: boolean;
+}
+
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string };
 
 export interface WfApi {
@@ -616,14 +887,19 @@ export interface WfApi {
   branches(): Promise<IpcResult<BranchSwitchView>>;
   switchBranch(name: string): Promise<IpcResult<{ message: string }>>;
   commitPlan(wp: string): Promise<IpcResult<{ hash: string }>>;
-  start(wp: string, ct: string): Promise<IpcResult<null>>;
+  start(wp: string, ct: string, opts?: RunOptions): Promise<IpcResult<null>>;
   /** 실패한 세션을 보관하고 새 세션으로 다시 실행. expectedSessionId: 화면에서 본 세션 (그 사이 바뀌면 거부) */
-  restart(wp: string, ct: string, expectedSessionId: string): Promise<IpcResult<null>>;
+  restart(wp: string, ct: string, expectedSessionId: string, opts?: RunOptions): Promise<IpcResult<null>>;
+  /** 한도 초기화 후 자동 재개 예약을 취소한다. 수정한 파일·세션·로그는 그대로 둔다. */
+  cancelResume(wp: string, ct: string, id: string): Promise<IpcResult<null>>;
   revise(wp: string, ct: string, req: ReviseRequest): Promise<IpcResult<null>>;
   cancel(): Promise<IpcResult<null>>;
   changes(wp: string, ct: string): Promise<IpcResult<ChangesView>>;
   verify(wp: string, scope: string): Promise<IpcResult<null>>;
   cancelVerify(): Promise<IpcResult<null>>;
+  /** 결과를 받지 못한 검토를 같은 내용으로 다시 요청한다. */
+  retryCodexReview(wp: string, ct: string): Promise<IpcResult<null>>;
+  cancelCodexReview(): Promise<IpcResult<null>>;
   commit(wp: string, ct: string, req: CommitRequest): Promise<IpcResult<{ hash: string }>>;
   fetch(): Promise<IpcResult<null>>;
   push(wp: string): Promise<IpcResult<{ output: string }>>;
@@ -647,6 +923,16 @@ export interface WfApi {
   saveView(view: ViewState): Promise<IpcResult<null>>;
   /** "에디터에서 할 일" 항목 확인 체크 (사람의 확인 기록일 뿐 다른 단계를 통과 처리하지 않음) */
   checkGuide(wp: string, step: string, index: number, checked: boolean): Promise<IpcResult<GuideCheckResult>>;
+  /** 모델 사용량 조회. 모델 요청을 보내지 않는다. */
+  modelUsage(model: PieModel): Promise<IpcResult<ModelUsage>>;
+  /** PIE를 맡길 수 있는 에디터 상태인지 확인한다. 에디터는 바꾸지 않는다. */
+  pieCheck(wp: string, step: string, index: number): Promise<IpcResult<PieReady>>;
+  /** 고른 모델 하나로 PIE 항목을 실행한다. 시작하면 바로 돌아오고 끝나면 onPieChange로 알린다. */
+  pieStart(wp: string, step: string, index: number, model: PieModel): Promise<IpcResult<null>>;
+  pieCancel(): Promise<IpcResult<null>>;
+  /** 위임 실행에서 저장한 캡처 (data URL) */
+  pieCapture(wp: string, step: string, index: number, evidence: string): Promise<IpcResult<string>>;
+  onPieChange(cb: () => void): () => void;
   /** 텍스트를 클립보드에 복사 (대상 경로 복사) */
   copyText(text: string): Promise<IpcResult<null>>;
   /** 연결된 PR 상태를 GitHub에서 다시 확인한다 (중복 호출은 하나로 합친다) */
@@ -654,9 +940,25 @@ export interface WfApi {
   pickPath(kind: PathKind): Promise<IpcResult<LocalSettings>>;
   clearPath(kind: PathKind): Promise<IpcResult<LocalSettings>>;
   fix(action: FixAction): Promise<IpcResult<FixResult>>;
+  codexStatus(): Promise<IpcResult<CodexStatus>>;
+  designList(): Promise<IpcResult<DesignSummary[]>>;
+  designCreate(): Promise<IpcResult<DesignDraft>>;
+  designOpen(id: string): Promise<IpcResult<DesignDraft>>;
+  designDelete(id: string): Promise<IpcResult<null>>;
+  designSend(id: string, text: string): Promise<IpcResult<DesignDraft>>;
+  designCancel(id: string): Promise<IpcResult<null>>;
+  designEdit(id: string, edit: DesignEdit): Promise<IpcResult<DesignDraft>>;
+  /** 초안과 저장소 상태를 검사한다. 저장소에는 아무것도 쓰지 않는다. */
+  designCheck(id: string): Promise<IpcResult<DesignCheck>>;
+  /** 확인한 초안(rev)과 기준 Commit으로 새 브랜치를 만들고 WP를 기록한다. */
+  designRegister(id: string, expected: { rev: number; baseHash: string }): Promise<IpcResult<{ wp: string; message: string }>>;
+  /** 초안의 대화·내용이 바뀌었을 때 */
+  onDesignChange(cb: (id: string) => void): () => void;
   onRunEvent(cb: (msg: RunEventMessage) => void): () => void;
   onVerifyEvent(cb: (msg: VerifyEventMessage) => void): () => void;
   onActivity(cb: (list: Activity[]) => void): () => void;
+  /** 자동 재개 예약이 생기거나, 실행으로 바뀌거나, 끝났을 때 */
+  onResumeChange(cb: () => void): () => void;
   /** 이번 앱 실행에서 메인 프로세스가 받아 둔 CT 실행 로그 (별도 창·새로고침 복원용) */
   runLog(wp: string, ct: string): Promise<IpcResult<RunEventMessage[]>>;
   /** CT의 작업 대화 (세션별, 시간순). 세션 로그 파일에서 복원하므로 앱을 다시 켜도 남는다. */

@@ -103,9 +103,21 @@ export class VerifyRun extends EventEmitter {
     this.emit('event', e);
   }
 
-  async start(): Promise<void> {
+  /** 로그 파일을 연다. 열지 못하면 검증을 시작하지 않는다. */
+  async open(): Promise<void> {
     fs.mkdirSync(path.dirname(this.o.logFile), { recursive: true });
-    this.log = fs.createWriteStream(this.o.logFile, { flags: 'a' });
+    const log = fs.createWriteStream(this.o.logFile, { flags: 'a' });
+    await new Promise<void>((resolve, reject) => {
+      log.once('open', () => resolve());
+      log.once('error', reject);
+    });
+    // 검증 도중 로그를 쓰지 못해도 검증 결과는 끝까지 낸다.
+    log.on('error', () => {});
+    this.log = log;
+  }
+
+  async start(): Promise<void> {
+    if (!this.log) await this.open();
     const runItems = this.o.items.filter((i) => i.kind === 'run');
     const results: CheckResult[] = [];
     this.emitEvent({ type: 'started', names: runItems.map((i) => i.name) });
@@ -113,7 +125,7 @@ export class VerifyRun extends EventEmitter {
     let stop = false;
     for (let i = 0; i < runItems.length; i++) {
       const item = runItems[i];
-      if (stop) {
+      if (stop || this.cancelled) {
         results.push({ name: item.name, command: item.command!, outcome: 'skipped', exitCode: null, durationMs: 0, tail: '' });
         continue;
       }
@@ -125,7 +137,7 @@ export class VerifyRun extends EventEmitter {
     }
 
     const outcome = this.cancelled ? 'cancelled' : results.every((r) => r.outcome === 'passed') ? 'passed' : 'failed';
-    this.log.end(`# done ${outcome}\n`);
+    this.log?.end(`# done ${outcome}\n`);
     this.emitEvent({ type: 'done', outcome, results, logFile: this.o.logFile });
   }
 

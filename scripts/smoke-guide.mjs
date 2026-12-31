@@ -122,10 +122,12 @@ const svc3 = new WorkflowService(new LocalStore(store));
 await svc3.openRepo(repoBc);
 await svc3.startPackage(WP);
 await svc3.push(WP);
+// 실행이 끝나면 앱이 검증을 자동으로 시작한다. 그 검증까지 끝난 뒤 에셋을 저장하고 다시 검증한다.
 await new Promise((resolve) => {
-  svc3.on('run-event', (m) => m.event.type === 'done' && resolve());
+  svc3.on('verify-event', (m) => m.event.type === 'done' && resolve());
   svc3.start(WP, 'CT-001');
 });
+while (svc3.busy()) await new Promise((r) => setTimeout(r, 50));
 fs.mkdirSync(path.join(repoBc, 'Content', 'LB', 'Data'), { recursive: true });
 fs.writeFileSync(path.join(repoBc, 'Content', 'LB', 'Data', 'DA_Test.uasset'), Buffer.from([0, 1, 2, 3, 0, 255]));
 await new Promise((resolve) => {

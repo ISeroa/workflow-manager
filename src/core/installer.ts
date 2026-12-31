@@ -87,7 +87,7 @@ function openConsole(title: string, lines: string[]) {
 }
 
 /** 환경 점검 항목의 해결 동작을 실행한다. */
-export async function runFix(action: FixAction, tools: { claudeExe?: string; ghExe?: string }): Promise<FixResult> {
+export async function runFix(action: FixAction, tools: { claudeExe?: string; ghExe?: string; codexExe?: string }): Promise<FixResult> {
   // 자동 테스트에서는 실제 사용자 인증(Claude·gh 로그인)을 건드리지 않는다.
   if (process.env.WF_TEST === '1' && action.kind === 'login') return { ok: false, message: '테스트 모드에서는 로그인 창을 열지 않아요.' };
   switch (action.kind) {
@@ -111,6 +111,10 @@ export async function runFix(action: FixAction, tools: { claudeExe?: string; ghE
       if (action.tool === 'claude') {
         if (!tools.claudeExe) return { ok: false, message: 'Claude Code를 먼저 설치하세요.' };
         openConsole('Claude 로그인', ['echo 브라우저에서 Anthropic 계정으로 로그인하세요.', 'echo.', `"${tools.claudeExe}" auth login`]);
+      } else if (action.tool === 'codex') {
+        if (!tools.codexExe) return { ok: false, message: 'Codex CLI를 먼저 설치하세요.' };
+        const cmd = tools.codexExe.toLowerCase().endsWith('.js') ? `node "${tools.codexExe}"` : `"${tools.codexExe}"`;
+        openConsole('Codex 로그인', ['echo 브라우저에서 ChatGPT 계정으로 로그인하세요.', 'echo.', `${cmd} login`]);
       } else {
         if (!tools.ghExe) return { ok: false, message: 'GitHub CLI를 먼저 설치하세요.' };
         openConsole('GitHub 로그인', [

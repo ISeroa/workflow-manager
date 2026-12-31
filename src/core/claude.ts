@@ -1,9 +1,10 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import type { Denial, PathCategory, RunEvent, RunOutcome } from '../shared/types.js';
+import type { Denial, PathCategory, RunEvent, RunOutcome, RunStopReason } from '../shared/types.js';
 import { logFooter, logHeader, type RunLogInfo } from './conversation.js';
 import { normalizePath } from './guard.js';
 import { personalClaudeExe } from './personal.js';
@@ -65,14 +66,43 @@ export function resolveClaudeExe(): string {
   throw new Error('claude 실행 파일을 찾지 못했어요. Claude Code를 설치하거나 WF_CLAUDE_EXE 환경 변수를 설정하세요.');
 }
 
+/**
+ * `/usage`는 CLI가 직접 처리하는 명령이라 모델을 부르지 않는다. 이 명령을 모르는 버전이 문장으로 보내더라도
+ * 모델에 닿지 않게 API 주소를 닫힌 포트로 바꾼다 (사용량은 이 주소와 별도로 조회된다. 2.1.341에서 확인).
+ */
+export function claudeUsage(exe: string, timeoutMs = 30_000): Promise<{ limits: Record<string, unknown>[] } | { error: string }> {
+  assertClaudeAllowed(exe);
+  const cmd = claudeCommand(exe, ['-p', '/usage', '--restricted', '--strict-mcp-config', '--tools', '', '--no-session-persistence', '--output-format', 'stream-json', '--verbose', '--max-turns', '1']);
+  return new Promise((resolve) => {
+    const child = execFile(
+      cmd.file,
+      cmd.args,
+      { encoding: 'utf8', windowsHide: true, timeout: timeoutMs, cwd: os.tmpdir(), maxBuffer: 4 * 1024 * 1024, env: { ...cmd.env, ANTHROPIC_BASE_URL: 'http://127.0.0.1:9' } },
+      (err, stdout) => {
+        for (const line of String(stdout).split('\n')) {
+          try {
+            const m = JSON.parse(line);
+            const limits = m.local_command_run?.command === 'usage' ? m.usage_report?.rate_limits?.limits : undefined;
+            if (Array.isArray(limits) && limits.length) return resolve({ limits });
+          } catch {
+            /* JSON이 아닌 출력 */
+          }
+        }
+        resolve({ error: err?.killed ? 'Claude 사용량 조회가 시간 안에 끝나지 않았어요.' : '이 Claude Code에서 사용량을 읽지 못했어요.' });
+      },
+    );
+    child.stdin?.end();
+  });
+}
+
 /** `claude auth status` 결과. JSON을 읽지 못하면 종료 코드로 판단한다. 실제 작업(유료 호출)은 하지 않는다. */
-export function claudeAuthStatus(exe: string, timeoutMs = 20_000): Promise<{ loggedIn: boolean; who: string; error?: string }> {
+export function claudeAuthStatus(exe: string, timeoutMs = 20_000): Promise<{ loggedIn: boolean; who: string; plan?: string; error?: string }> {
   const cmd = claudeCommand(exe, ['auth', 'status']);
   return new Promise((resolve) => {
     execFile(cmd.file, cmd.args, { encoding: 'utf8', windowsHide: true, timeout: timeoutMs, env: cmd.env }, (err, stdout, stderr) => {
       try {
         const j = JSON.parse(stdout);
-        resolve({ loggedIn: !!j.loggedIn, who: j.email ?? j.authMethod ?? '' });
+        resolve({ loggedIn: !!j.loggedIn, who: j.email ?? j.authMethod ?? '', plan: j.subscriptionType ?? j.authMethod });
       } catch {
         resolve({ loggedIn: !err, who: '', error: err ? (stderr || err.message).trim() : undefined });
       }
@@ -96,9 +126,11 @@ export interface ClaudeRunOptions {
   /** 작업 대화 복원용으로 로그에 함께 남길 정보 */
   logInfo: RunLogInfo;
   classify: (relPath: string) => PathCategory;
+  /** 코드 편집이 아닌 실행(PIE 위임)의 전용 인자. 없으면 편집 세션 인자를 쓴다. */
+  args?: string[];
 }
 
-export function buildClaudeArgs(o: Omit<ClaudeRunOptions, 'exe' | 'cwd' | 'prompt' | 'timeoutMs' | 'logFile' | 'logInfo' | 'classify'>): string[] {
+export function buildClaudeArgs(o: Omit<ClaudeRunOptions, 'exe' | 'cwd' | 'prompt' | 'timeoutMs' | 'logFile' | 'logInfo' | 'classify' | 'args'>): string[] {
   const args = [
     '-p',
     '--restricted',
@@ -126,6 +158,17 @@ function textOf(content: unknown): string {
   return '';
 }
 
+/**
+ * rate_limit_event의 resetsAt을 epoch ms로 바꾼다. 공식 스키마에는 단위가 없지만 실제 로그의 값은 초 단위였다.
+ * 숫자가 아니거나 0 이하면 undefined.
+ */
+export function resetTimeMs(v: unknown): number | undefined {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return undefined;
+  return v < 1e12 ? v * 1000 : v;
+}
+
+const AUTH_ERRORS = ['authentication_failed', 'oauth_org_not_allowed', 'account_on_hold'];
+
 /** Claude 실행 한 번. 'event' 이벤트로 RunEvent를 내보내고, 마지막에 'done' 이벤트를 한 번 보낸다. */
 export class ClaudeRun extends EventEmitter {
   private child?: ChildProcess;
@@ -134,7 +177,11 @@ export class ClaudeRun extends EventEmitter {
   private finished = false;
   private stderrTail = '';
   private toolNames = new Map<string, string>();
-  private result?: { subtype: string; isError: boolean; text?: string; numTurns?: number; costUsd?: number; denials: unknown[] };
+  /** 마지막으로 받은 한도 상태. 거절 뒤 다시 허용되거나 작업이 이어지면 중단 원인으로 보지 않는다. */
+  private limit?: { rejected: boolean; resetsAt?: number; credits: boolean };
+  /** 마지막 assistant 메시지의 오류 종류 (SDKAssistantMessageError) */
+  private assistantError?: string;
+  private result?: { subtype: string; isError: boolean; apiStatus?: number; text?: string; numTurns?: number; costUsd?: number; denials: unknown[] };
   private timer?: NodeJS.Timeout;
   private log?: fs.WriteStream;
   /** 로그가 파일에 모두 쓰이면 끝난다. */
@@ -169,9 +216,9 @@ export class ClaudeRun extends EventEmitter {
     fs.appendFileSync(this.o.logFile, logHeader(this.o.sessionId, this.o.resume, this.o.logInfo), 'utf8');
     this.log = fs.createWriteStream(this.o.logFile, { flags: 'a' });
     this.logClosed = new Promise((resolve) => this.log!.once('close', () => resolve()));
-    const args = buildClaudeArgs(this.o);
+    const args = this.o.args ?? buildClaudeArgs(this.o);
 
-    this.emitEvent({ type: 'started', sessionId: this.o.sessionId, resume: this.o.resume, prompt: this.o.prompt });
+    this.emitEvent({ type: 'started', sessionId: this.o.sessionId, resume: this.o.resume, prompt: this.o.prompt, auto: this.o.logInfo.request?.auto });
     try {
       // 실행 직전에도 한 번 더 확인한다 (테스트 모드에서 실제 Claude로 넘어가지 않도록).
       assertClaudeAllowed(this.o.exe);
@@ -232,9 +279,18 @@ export class ClaudeRun extends EventEmitter {
       case 'system':
         if (m.subtype === 'init') this.emitEvent({ type: 'init', model: m.model });
         break;
+      case 'rate_limit_event': {
+        const info = m.rate_limit_info ?? {};
+        this.emit('limit', info);
+        this.limit = { rejected: info.status === 'rejected', resetsAt: resetTimeMs(info.resetsAt), credits: info.errorCode === 'credits_required' };
+        break;
+      }
       case 'assistant':
+        this.assistantError = typeof m.error === 'string' ? m.error : undefined;
         for (const c of m.message?.content ?? []) {
           if (c.type === 'tool_use') {
+            // 거절 뒤에도 모델이 계속 일했으면 그 거절 때문에 멈춘 것이 아니다.
+            if (this.limit?.rejected) this.limit = undefined;
             this.toolNames.set(c.id, c.name);
             this.emitEvent({ type: 'tool', name: c.name, target: this.describe(c.input) });
           } else if (c.type === 'text' && c.text?.trim()) {
@@ -257,7 +313,8 @@ export class ClaudeRun extends EventEmitter {
         this.result = {
           subtype: String(m.subtype ?? ''),
           isError: Boolean(m.is_error),
-          text: typeof m.result === 'string' ? m.result : undefined,
+          apiStatus: typeof m.api_error_status === 'number' ? m.api_error_status : undefined,
+          text: typeof m.result === 'string' ? m.result : Array.isArray(m.errors) ? m.errors.filter((x: unknown) => typeof x === 'string').join('\n') || undefined : undefined,
           numTurns: m.num_turns,
           costUsd: m.total_cost_usd,
           denials: Array.isArray(m.permission_denials) ? m.permission_denials : [],
@@ -279,6 +336,19 @@ export class ClaudeRun extends EventEmitter {
     });
   }
 
+  /** 오류로 끝난 원인. 다른 원인이 분명하면 한도 거절을 받았더라도 한도 때문이라고 보지 않는다. */
+  private stopReason(): RunStopReason {
+    const { subtype = '', apiStatus, text = '' } = this.result ?? {};
+    const err = this.assistantError;
+    if (subtype === 'error_max_turns') return 'max-turns';
+    const said = `${text}\n${this.stderrTail}`;
+    if (/No conversation found/i.test(said)) return 'session';
+    if ((err && AUTH_ERRORS.includes(err)) || apiStatus === 401 || apiStatus === 403 || /Invalid API key|run \/login/i.test(said)) return 'auth';
+    if (err === 'billing_error' || apiStatus === 402 || (this.limit?.rejected && this.limit.credits)) return 'credits';
+    if (!this.limit?.rejected || (err && err !== 'rate_limit') || (apiStatus !== undefined && apiStatus !== 429)) return 'error';
+    return this.limit.resetsAt ? 'limit' : 'limit-no-reset';
+  }
+
   private finish(code: number | null, spawnError?: string) {
     if (this.finished) return;
     this.finished = true;
@@ -286,19 +356,22 @@ export class ClaudeRun extends EventEmitter {
 
     let outcome: RunOutcome;
     let message: string | undefined;
+    let reason: RunStopReason | undefined;
     if (spawnError) {
+      reason = 'error';
       outcome = 'error';
       message = spawnError;
     } else if (this.cancelled) {
-      outcome = 'cancelled';
+      outcome = reason = 'cancelled';
       message = '사용자가 실행을 중단했어요.';
     } else if (this.timedOut) {
-      outcome = 'timeout';
+      outcome = reason = 'timeout';
       message = `제한 시간(${Math.round(this.o.timeoutMs / 60000)}분)을 넘겨 실행을 중단했어요.`;
     } else if (code === 0 && this.result && !this.result.isError) {
       outcome = 'success';
     } else {
       outcome = 'error';
+      reason = this.stopReason();
       if (this.result?.subtype === 'error_max_turns') message = `최대 턴 수(${this.o.maxTurns})를 넘겨 Claude가 멈췄어요.`;
       else if (this.result) message = `Claude가 오류로 끝났어요 (${this.result.subtype}). ${this.result.text ?? ''}`.trim();
       else message = `Claude가 결과 없이 종료됐어요 (종료 코드 ${code}). ${this.stderrTail.trim().split('\n').slice(-3).join(' ')}`.trim();
@@ -310,6 +383,8 @@ export class ClaudeRun extends EventEmitter {
       outcome,
       exitCode: code,
       message,
+      reason,
+      resetsAt: reason === 'limit' ? this.limit?.resetsAt : undefined,
       resultText: this.result?.text,
       numTurns: this.result?.numTurns,
       costUsd: this.result?.costUsd,

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
 import { CONVENTIONAL_TYPES, type PrTitleRule } from '../shared/prtitle.js';
+import { pieSides, type PieInput, type PieNetMode, type PieSpec } from '../shared/types.js';
 
 export interface ProjectConfig {
   base: string;
@@ -167,6 +168,8 @@ export interface GuideItem {
   expected: string;
   /** 에디터 종료 → 일반 빌드 → 재실행이 필요함 */
   restartEditor: boolean;
+  /** 앱이 모델에게 맡길 수 있는 PIE 실행 설정. 이 설정이 있는 항목만 [대신 맡기기]를 보여 준다. */
+  pie?: PieSpec;
 }
 
 export interface GuideStep {
@@ -184,6 +187,74 @@ export interface GuideStep {
 }
 
 export const EDITOR_GUIDE_FILE = 'editor-guide.yaml';
+
+const NET_MODES: PieNetMode[] = ['standalone', 'listen_server', 'dedicated_server'];
+/** Unreal이 패키지 경로에 쓰지 못하게 하는 글자(INVALID_LONGPACKAGE_CHARACTERS)만 거른다. 한글과 하이픈은 쓸 수 있다. */
+const GAME_PATH = /^\/Game(\/[^\s\\/:*?"<>|',.&!~@#]+)+$/;
+
+/** item의 선택 항목 pie. 적힌 값만 읽고 빠진 값을 자연어 설명에서 추측하지 않는다. */
+function readPie(v: unknown, where: string, errors: string[]): PieSpec | undefined {
+  const err = (m: string) => void errors.push(`${where}: ${m}`);
+  const isObj = (x: unknown): x is Obj => !!x && typeof x === 'object' && !Array.isArray(x);
+  const known = (o: Obj, keys: string[], at: string) => {
+    const bad = Object.keys(o).filter((k) => !keys.includes(k));
+    if (bad.length) err(`${at}알 수 없는 항목 ${bad.join(', ')}`);
+  };
+  if (!isObj(v)) return err('map·net_mode·steps·expect를 가진 항목이어야 해요.') as undefined;
+  const before = errors.length;
+  known(v, ['map', 'net_mode', 'clients', 'inputs', 'steps', 'expect'], '');
+  const r = new Reader(where, errors);
+  const map = r.str(v, 'map', true);
+  if (map && !GAME_PATH.test(map)) err(`map은 /Game/으로 시작하는 맵 경로여야 해요 ('${map}').`);
+  const netMode = r.str(v, 'net_mode', true) as PieNetMode;
+  if (netMode && !NET_MODES.includes(netMode)) err(`net_mode는 ${NET_MODES.join(', ')} 중 하나여야 해요 ('${netMode}').`);
+  const clients = v.clients ?? 0;
+  if (netMode === 'standalone') {
+    if (clients !== 0) err('standalone에는 clients를 쓸 수 없어요.');
+  } else if (!Number.isInteger(clients) || (clients as number) < 1 || (clients as number) > 3) err('clients(서버 외 클라이언트 수)는 1~3이어야 해요.');
+  const texts = (key: string): string[] => {
+    const a = v[key];
+    if (Array.isArray(a) && a.length && a.every((x) => typeof x === 'string' && x.trim())) return a.map((x: string) => x.trim());
+    err(`'${key}'는 하나 이상의 문장 목록이어야 해요.`);
+    return [];
+  };
+  const steps = texts('steps');
+  const inputs: PieInput[] = [];
+  if (v.inputs !== undefined && !Array.isArray(v.inputs)) err("'inputs'는 목록이어야 해요.");
+  for (const [i, x] of (Array.isArray(v.inputs) ? v.inputs : []).entries()) {
+    const at = `inputs[${i}]: `;
+    if (!isObj(x)) {
+      err(`${at}id·action을 가진 항목이어야 해요.`);
+      continue;
+    }
+    known(x, ['id', 'action', 'value', 'hold_ms'], at);
+    const id = typeof x.id === 'string' ? x.id.trim() : '';
+    const action = typeof x.action === 'string' ? x.action.trim() : '';
+    if (!/^[\w-]+$/.test(id) || inputs.some((n) => n.id === id)) err(`${at}id는 겹치지 않는 영문·숫자여야 해요.`);
+    if (!GAME_PATH.test(action)) err(`${at}action은 /Game/으로 시작하는 Input Action 경로여야 해요.`);
+    const value = x.value ?? { x: 1 };
+    if (!isObj(value) || !Object.keys(value).length || Object.entries(value).some(([k, n]) => !['x', 'y', 'z'].includes(k) || typeof n !== 'number' || !Number.isFinite(n))) err(`${at}value는 x·y·z 숫자여야 해요.`);
+    const holdMs = x.hold_ms ?? 0;
+    if (typeof holdMs !== 'number' || !(holdMs >= 0 && holdMs <= 10_000)) err(`${at}hold_ms는 0~10000이어야 해요.`);
+    inputs.push({ id, action, value: value as PieInput['value'], holdMs: holdMs as number });
+  }
+  const spec: PieSpec = { map, netMode, clients: Number(clients), inputs, steps, expect: [] };
+  if (!Array.isArray(v.expect) || !v.expect.length) err("'expect'는 하나 이상 있는 목록이어야 해요.");
+  else {
+    const sides = errors.length > before ? undefined : pieSides(spec);
+    v.expect.forEach((x: unknown, i: number) => {
+      const at = `expect[${i}]: `;
+      if (!isObj(x)) return err(`${at}on·text를 가진 항목이어야 해요.`);
+      known(x, ['on', 'text'], at);
+      const on = x.on ?? (netMode === 'standalone' ? 'standalone' : undefined);
+      const text = typeof x.text === 'string' ? x.text.trim() : '';
+      if (!text) err(`${at}text(기대 결과)가 필요해요.`);
+      if (sides && !sides.includes(String(on))) err(`${at}on은 ${sides.join(', ')} 중 하나여야 해요.`);
+      spec.expect.push({ id: `c${i + 1}`, on: String(on), text });
+    });
+  }
+  return errors.length > before ? undefined : spec;
+}
 
 /**
  * WP 폴더의 editor-guide.yaml (앱 전용, 선택). 사람이 쓴 안내만 읽고, 코드에서 절차를 추측하지 않는다.
@@ -239,7 +310,7 @@ function readEditorGuide(dir: string, dirName: string, tasks: TaskDef[], errors:
           return;
         }
         const o = it as Obj;
-        const badI = Object.keys(o).filter((k) => !['target', 'action', 'expected', 'restart_editor'].includes(k));
+        const badI = Object.keys(o).filter((k) => !['target', 'action', 'expected', 'restart_editor', 'pie'].includes(k));
         if (badI.length) errors.push(`${iw}: 알 수 없는 항목 ${badI.join(', ')}`);
         const ir = new Reader(iw, errors);
         if (o.restart_editor !== undefined && typeof o.restart_editor !== 'boolean') errors.push(`${iw}: restart_editor는 true 또는 false여야 해요.`);
@@ -248,9 +319,10 @@ function readEditorGuide(dir: string, dirName: string, tasks: TaskDef[], errors:
           action: ir.str(o, 'action', true),
           expected: ir.str(o, 'expected', true),
           restartEditor: o.restart_editor === true,
+          pie: o.pie === undefined || o.pie === null ? undefined : readPie(o.pie, `${iw}.pie`, errors),
         });
       });
-    // beforeCommit이 없으면 JSON에서 빠지므로 기존 after/before step의 해시(확인 기록)는 바뀌지 않는다.
+    // beforeCommit·pie가 없으면 JSON에서 빠지므로 기존 after/before step의 해시(확인 기록)는 바뀌지 않는다.
     const def = { id, after: after || undefined, beforeCommit: beforeCommit || undefined, beforePr: beforeRaw === 'PR', title, items };
     steps.push({ ...def, hash: crypto.createHash('sha1').update(JSON.stringify(def)).digest('hex') });
   });

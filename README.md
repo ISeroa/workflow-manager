@@ -9,8 +9,9 @@ Claude Code 실행, 변경 Diff 확인, 자동·수동 검증, Commit, Push, Git
 1. `start.cmd`를 실행한다.
 2. 환경 점검에서 Git, Claude Code, GitHub CLI 설치·로그인 상태를 확인한다.
 3. `.workflow/`가 있는 대상 저장소를 선택한다.
-4. WP의 다음 CT를 실행하고 Diff와 검증 결과를 확인한다. 고칠 점이 있으면 `작업 대화`에서 같은 Claude 세션에 추가 작업을 지시한다.
-5. 승인한 변경만 Commit·Push하고 모든 CT가 끝나면 PR을 준비한다.
+4. 새 계획은 `새 WP`에서 Codex와 설계해 새 브랜치에 등록하고 `계획 변경 Commit`을 누른다. 밖에서 작성한 `.workflow/changes` 계획도 그대로 쓸 수 있다.
+5. WP의 다음 CT를 실행하고 Diff와 검증 결과를 확인한다. 고칠 점이 있으면 `작업 대화`에서 같은 Claude 세션에 추가 작업을 지시한다.
+6. 승인한 변경만 Commit·Push하고 모든 CT가 끝나면 PR을 준비한다.
 
 PC별 설치와 로그인 절차는 [SETUP.md](SETUP.md)를 참고한다.
 
