@@ -5,9 +5,9 @@
 ## 저장소 상태
 
 - 저장소: `D:\GameDevelop\workflow_manager`
-- 브랜치: `feat/codex-design-auto-resume`
+- 브랜치: `main`
 - 기능 변경은 Core, Electron/UI, 테스트 계층으로 나누어 Commit했다.
-- 원격의 같은 이름 브랜치에 Push했다. PR #1(main 대상)이 열려 있다.
+- PR #1(`feat/codex-design-auto-resume` → `main`)을 2027-01-01에 Merge했다 (Merge Commit `db8d300`). 작업 브랜치는 로컬과 원격에서 지웠다.
 - 보존된 단계별 patch는 메인 체크아웃에 다시 적용하지 않는다.
 
 ## 적용 완료
